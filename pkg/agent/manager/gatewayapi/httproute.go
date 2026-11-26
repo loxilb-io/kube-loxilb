@@ -1065,15 +1065,30 @@ func (h *HTTPRouteManager) ingressFor(httpRoute *v1.HTTPRoute, gateway *v1.Gatew
 	routeName := types.NamespacedName{Namespace: httpRoute.Namespace, Name: httpRoute.Name}
 	https := listener.Protocol == v1.HTTPSProtocolType
 	var taken []string
-	backendNamespaces := map[string]string{}
-	for _, rule := range httpRoute.Spec.Rules {
-		paths, left := h.rulePaths(httpRoute, rule, newIngress, backendNamespaces, warn)
-		for _, note := range left {
+	addNotes := func(more []string) {
+		for _, note := range more {
 			if !slices.Contains(notes, note) {
 				notes = append(notes, note)
 			}
 		}
+	}
+	backendNamespaces := map[string]string{}
+	var routePaths []ingressPath
+	for ri, rule := range httpRoute.Spec.Rules {
+		paths, left := h.rulePaths(httpRoute, ri, rule, newIngress, backendNamespaces, warn)
+		addNotes(left)
+		routePaths = append(routePaths, paths...)
+	}
+	routePaths, left = onePathEach(routePaths)
+	addNotes(left)
 
+	for ri := range httpRoute.Spec.Rules {
+		var paths []netv1.HTTPIngressPath
+		for _, p := range routePaths {
+			if p.rule == ri {
+				paths = append(paths, p.HTTPIngressPath)
+			}
+		}
 		// A rule whose backends are all served elsewhere adds nothing; an
 		// IngressRule without paths would make the whole Ingress invalid.
 		if len(paths) == 0 {
@@ -1121,107 +1136,6 @@ func (h *HTTPRouteManager) ingressFor(httpRoute *v1.HTTPRoute, gateway *v1.Gatew
 	}
 
 	return newIngress, "", notes
-}
-
-// rulePaths - the Ingress paths of one route rule, one for each match and
-// backend an Ingress can carry, and what it leaves out.
-//
-// A backend in another namespace than the route's is left out unless a
-// ReferenceGrant there permits it. One in another namespace than ing's is
-// noted on ing, where loxilb-ingress looks for it: by the Service's name. So
-// an Ingress cannot have two backends of one name in different namespaces;
-// backendNamespaces holds the namespace each name has on ing so far, and a
-// later one in another namespace is left out.
-func (h *HTTPRouteManager) rulePaths(httpRoute *v1.HTTPRoute, rule v1.HTTPRouteRule, ing *netv1.Ingress, backendNamespaces map[string]string, warn bool) ([]netv1.HTTPIngressPath, []string) {
-	var paths []netv1.HTTPIngressPath
-	var left []string
-	for _, match := range rule.Matches {
-		for _, backref := range rule.BackendRefs {
-			// An Ingress backend is always a Service. A backendRef that
-			// names something else has to be skipped rather than read as
-			// one, or the Ingress ends up pointing at a Service that was
-			// never created and the route silently forwards nowhere.
-			switch classifyBackendRef(backref.BackendObjectReference) {
-			case backendService:
-			case backendInferencePool:
-				// Handled by the InferencePool controller, which programs
-				// the loxilb rule directly instead of going through an
-				// Ingress.
-				klog.V(4).Infof("HTTPRoute %s/%s: backendRef %s is an InferencePool, not an Ingress backend",
-					httpRoute.Namespace, httpRoute.Name, backendRefDescription(backref.BackendObjectReference))
-				continue
-			default:
-				if warn {
-					klog.Warningf("HTTPRoute %s/%s: backendRef %s is not supported - skipping",
-						httpRoute.Namespace, httpRoute.Name, backendRefDescription(backref.BackendObjectReference))
-				}
-				continue
-			}
-
-			namespace := httpRoute.Namespace
-			if backref.Namespace != nil {
-				namespace = string(*backref.Namespace)
-			}
-			if namespace != httpRoute.Namespace && !h.referenceGrants.Permits(
-				grantReference{Group: v1.GroupName, Kind: kindHTTPRoute, Namespace: httpRoute.Namespace},
-				grantReference{Group: "", Kind: "Service", Namespace: namespace, Name: string(backref.Name)},
-			) {
-				if warn {
-					klog.Warningf("HTTPRoute %s/%s: no ReferenceGrant in namespace %s permits backendRef %s - skipping",
-						httpRoute.Namespace, httpRoute.Name, namespace, backendRefDescription(backref.BackendObjectReference))
-				}
-				continue
-			}
-			name := string(backref.Name)
-			if had, ok := backendNamespaces[name]; ok && had != namespace {
-				note := fmt.Sprintf("backendRef %s/%s is left out: its Ingress names a backend's namespace by the Service's name, and has %s/%s",
-					namespace, name, had, name)
-				if !slices.Contains(left, note) {
-					left = append(left, note)
-				}
-				continue
-			}
-			backendNamespaces[name] = namespace
-			if namespace != ing.Namespace {
-				ing.Annotations["external-backend-service"] = "true"
-				ing.Annotations["service-"+name+"-namespace"] = namespace
-			}
-
-			newIngressPath := netv1.HTTPIngressPath{
-				Backend: netv1.IngressBackend{
-					Service: &netv1.IngressServiceBackend{
-						Name: string(backref.Name),
-						Port: netv1.ServiceBackendPort{},
-					},
-				},
-			}
-
-			if match.Path != nil {
-				if match.Path.Value != nil {
-					newIngressPath.Path = *match.Path.Value
-				}
-				if match.Path.Type != nil {
-					switch *match.Path.Type {
-					case v1.PathMatchExact:
-						exactType := netv1.PathTypeExact
-						newIngressPath.PathType = &exactType
-					case v1.PathMatchPathPrefix:
-						fallthrough
-					default:
-						prefixType := netv1.PathTypePrefix
-						newIngressPath.PathType = &prefixType
-					}
-				}
-			}
-			if backref.Port != nil {
-				newIngressPath.Backend.Service.Port.Number = int32(*backref.Port)
-			}
-			// TODO: now httpRoute don't support Path Type RegularExpression
-
-			paths = append(paths, newIngressPath)
-		}
-	}
-	return paths, left
 }
 
 // programmedAnnotationPrefix - the annotations a loxilb-ingress pod notes on
