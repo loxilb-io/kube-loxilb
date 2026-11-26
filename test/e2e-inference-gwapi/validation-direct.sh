@@ -990,6 +990,64 @@ dup_gone() { [[ -z "$(dup_ingresses)" ]]; }
 poll 30 dup_gone
 check "Ingresses for dup.example.com, the routes gone" "$(dup_ingresses)" ""
 
+echo "=== D17. one route asks for a path twice on the HTTPS listener ==="
+# loxilb-ingress makes a gateway rule of each Ingress path, and the gateway
+# keeps one for a host and path, Exact and PathPrefix alike. So the route's
+# Ingress has each path once: the Exact /x of rule 1 rather than the PathPrefix
+# of rule 0, /t for the PathPrefix /t/ (which, sent with its slash, took /t/
+# alone), and for the rule that splits its traffic its first backend. Builds
+# before this one asked for /x twice and for / once for each backend:
+# loxilb-ingress kept one of each, served /x by the PathPrefix, and finding
+# rules missing made them all again every time it handled the Ingress.
+kubectl apply -f - >/dev/null <<'YAML'
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: {name: inroute, namespace: web}
+spec:
+  parentRefs: [{name: direct-gw, sectionName: https}]
+  hostnames: [inr.example.com]
+  rules:
+    - matches: [{path: {type: PathPrefix, value: /x}}]
+      backendRefs: [{name: web-b, port: 80}]
+    - matches: [{path: {type: Exact, value: /x}}]
+      backendRefs: [{name: web-a, port: 80}]
+    - matches: [{path: {type: PathPrefix, value: /t/}}]
+      backendRefs: [{name: web-b, port: 80}]
+    - backendRefs: [{name: web-a, port: 80}, {name: web-b, port: 80}]
+YAML
+inr_body() { curl -sk --max-time 3 --resolve "inr.example.com:$TLS_PORT:$VIP" "https://inr.example.com:$TLS_PORT$1" | head -c 5; }
+inr_paths() {
+  kubectl -n web get ingress -o json | jq -r '[.items[] | select(.metadata.annotations["parent-http-route"] == "inroute")
+    | .spec.rules[] | .http.paths[] | "\(.path)(\(.pathType))->\(.backend.service.name)"] | sort | join(",")'
+}
+inr_served() { [[ "$(inr_body /x)" == web-a && "$(inr_body /t/s)" == web-b ]]; }
+poll 60 inr_served
+check "the route's Ingress has each path once" "$(inr_paths)" "/(Prefix)->web-a,/t(Prefix)->web-b,/x(Exact)->web-a"
+INR=$(route_cond inroute Accepted)
+[[ "$INR" == True/Accepted/* && "$INR" == *'served as an Exact match of rule 1, not as a PathPrefix match of rule 0'* &&
+  "$INR" == *'rule 3 splits its traffic'* ]] &&
+  ok "the route is accepted, and says what its Ingress leaves out" || bad "the route is accepted, and says what its Ingress leaves out" "$INR"
+INR_SINCE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+# /x/s is the PathPrefix /x's in Gateway API, left out for the Exact match:
+# the shorter / has it.
+declare -A INR_WANT=([/x]=web-a [/x/s]=web-a [/t]=web-b [/t/s]=web-b [/]=web-a)
+INR_WRONG=0; INR_N=0; INR_END=$((SECONDS + 40))
+while ((SECONDS < INR_END)); do
+  for p in "${!INR_WANT[@]}"; do
+    INR_N=$((INR_N + 1))
+    [[ "$(inr_body "$p")" == "${INR_WANT[$p]}" ]] || INR_WRONG=$((INR_WRONG + 1))
+  done
+  sleep 0.3
+done
+check "of $INR_N requests over 40 s, the ones another backend or nothing answered" "$INR_WRONG" 0
+INR_ING=$(kubectl -n web get ingress -o json | jq -r '[.items[] | select(.metadata.annotations["parent-http-route"] == "inroute") | .metadata.name] | join(",")')
+check "times loxilb-ingress made the Ingress's rules again meanwhile" \
+  "$(kubectl -n kube-system logs -l app=loxilb-ingress --tail=-1 --since-time="$INR_SINCE" 2>/dev/null | grep 'delete+recreate' | grep -c "_${INR_ING}_")" 0
+kubectl -n web delete httproute inroute >/dev/null
+inr_gone() { [[ -z "$(inr_paths)" ]]; }
+poll 30 inr_gone
+check "the route's Ingress, the route gone" "$(inr_paths)" ""
+
 echo
 if [[ $fails -eq 0 ]]; then
   echo "SCENARIO-e2e-direct [OK]"
