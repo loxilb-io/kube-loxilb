@@ -352,6 +352,15 @@ loxilb-ingress serves the Ingresses of all Gateways on one HTTP port and one HTT
 Gateway's address. So a route of one Gateway can take a host and path from a route of another, and
 requests for it to either Gateway reach the first route's backend.
 
+One route's Ingress asks loxilb-ingress for each of its paths once, as the gateway keeps one rule for a
+host and path. An Ingress path carries a path and one backend: through loxilb-ingress, a match's headers,
+query parameters and method are not matched, and a rule's filters are not applied. So of the matches
+for one path, an Exact one is served first, then one without headers, query parameters or method, then
+the first by the rules' order; the longer paths of a PathPrefix left out for an Exact match go to a
+shorter path. A PathPrefix that ends in `/` is sent without it, as Gateway API matches it. A rule that
+splits its traffic sends all of it to its backend with the largest weight, the first on a tie; a backend
+of weight 0 gets none. The route's status says what is left out.
+
 ### Inference Extension (InferencePool)
 
 Start with `--inferenceExtension` (which needs `--gatewayAPI`) to serve
