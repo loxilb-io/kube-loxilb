@@ -81,6 +81,23 @@ func TestReadBackAcceptsARuleStoredAsSent(t *testing.T) {
 	}
 }
 
+// From v0.9.9.2 the gateway keeps a rule's host in lower case, and reads it
+// back so. That is the rule as sent, not one to put right.
+func TestReadBackTakesAHostInLowerCase(t *testing.T) {
+	gw := authGateway(t)
+	gw.lowerHosts = true
+	m := &Manager{}
+	lb := plainModel()
+	lb.Service.Host, lb.Service.PathPrefix, lb.Service.PathMatchMode = "Shop.Example.com", "/", api.PathMatchModePrefix
+
+	if err := m.installLB(gw.client(t), lb, false); err != nil {
+		t.Fatalf("installLB: %v", err)
+	}
+	if posts, deletes, readBacks := gw.counts(); posts != 1 || deletes != 0 || readBacks != 1 {
+		t.Errorf("posts %d, deletes %d, read-backs %d; want 1, 0, 1", posts, deletes, readBacks)
+	}
+}
+
 // A peer that was down while the policy was removed comes back with it: the
 // replace leaves the omitted field as it was and answers 409. The read-back
 // sees the old policy and adds the rule again without it.

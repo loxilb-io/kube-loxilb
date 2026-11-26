@@ -145,7 +145,8 @@ func ruleDiff(sent *api.LoadBalancerService, got *api.RuleReadBack) []string {
 	differ("externalIP", sentIP != nil && sentIP.Equal(gotIP) || sentIP == nil && sent.ExternalIP == got.ExternalIP)
 	differ("port", sent.Port == got.Port)
 	differ("protocol", strings.EqualFold(sent.Protocol, got.Protocol))
-	differ("host", sent.Host == got.Host)
+	// The gateway keeps a host in lower case from v0.9.9.2.
+	differ("host", strings.EqualFold(sent.Host, got.Host))
 	differ("path_prefix", sent.PathPrefix == got.PathPrefix)
 	differ("model_name", sent.ModelName == got.ModelName)
 	differ("mode", sent.Mode == got.Mode)
