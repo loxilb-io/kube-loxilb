@@ -368,8 +368,10 @@ one backend: through loxilb-ingress, a match's headers, query parameters and met
 a rule's filters are not applied. So of the matches for one path, one without headers, query parameters
 or method is served first there, then a PathPrefix one, then the first by the rules' order. A PathPrefix
 that ends in `/` is sent without it, as Gateway API matches it. A rule that splits its traffic sends all
-of it to its backend with the largest weight, the first on a tie; a backend of weight 0 gets none. The
-route's status says what is left out.
+of it to its backend with the largest weight, the first on a tie; a backend of weight 0 gets none. A rule
+with filters is served without them: its response headers are not set, its path is not rewritten. One
+that only redirects has no backend, and is not served. The route stays accepted, and its status says
+what is left out and which filters are not applied.
 
 ### Inference Extension (InferencePool)
 

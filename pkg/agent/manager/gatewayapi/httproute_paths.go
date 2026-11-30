@@ -19,6 +19,7 @@ package gatewayapi
 import (
 	"fmt"
 	"slices"
+	"strings"
 
 	netv1 "k8s.io/api/networking/v1"
 	"k8s.io/klog/v2"
@@ -122,12 +123,34 @@ func onePathEach(paths []ingressPath) ([]ingressPath, []string) {
 	return kept, notes
 }
 
+// filterTypes - the types of a rule's filters and of its backendRefs', each
+// once, as they come.
+func filterTypes(rule v1.HTTPRouteRule) []string {
+	var types []string
+	add := func(filters []v1.HTTPRouteFilter) {
+		for _, f := range filters {
+			if t := string(f.Type); !slices.Contains(types, t) {
+				types = append(types, t)
+			}
+		}
+	}
+	add(rule.Filters)
+	for _, ref := range rule.BackendRefs {
+		add(ref.Filters)
+	}
+	return types
+}
+
 // rulePaths - the Ingress paths of rule ri of a route, one for each of its
 // matches, and what it leaves out.
 //
 // An Ingress path carries one backend, so a rule that splits its traffic
 // gets the one with the largest weight, the first of them on a tie. A
 // backend of weight 0 gets no requests, and is left out.
+//
+// An Ingress path carries no filters either: those of the rule and of its
+// backendRefs are not applied, and the rule is served without them. With no
+// backend at all, as a rule that only redirects has none, it is not served.
 //
 // A backend in another namespace than the route's is left out unless a
 // ReferenceGrant there permits it. One in another namespace than ing's is
@@ -201,11 +224,20 @@ func (h *HTTPRouteManager) rulePaths(httpRoute *v1.HTTPRoute, ri int, rule v1.HT
 		candidates = append(candidates, candidate{ref: backref, namespace: namespace, weight: weight})
 	}
 
+	filters := filterTypes(rule)
 	if len(candidates) == 0 {
 		if weightless {
 			left = append(left, fmt.Sprintf("rule %d has no backend with a weight", ri))
 		}
+		if len(rule.BackendRefs) == 0 && len(filters) > 0 {
+			left = append(left, fmt.Sprintf("rule %d has filters (%s), which its Ingress does not carry, and no backend: it is not served",
+				ri, strings.Join(filters, ", ")))
+		}
 		return nil, left
+	}
+	if len(filters) > 0 {
+		left = append(left, fmt.Sprintf("rule %d has filters (%s), which its Ingress does not carry: they are not applied",
+			ri, strings.Join(filters, ", ")))
 	}
 	chosen := candidates[0]
 	for _, c := range candidates[1:] {
