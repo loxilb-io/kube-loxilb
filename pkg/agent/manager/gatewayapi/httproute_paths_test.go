@@ -202,3 +202,69 @@ func TestARouteClaimsAPairWhateverItsMatch(t *testing.T) {
 		t.Errorf("younger route Accepted = %v %q, want True naming llm/old for /x", accepted, message)
 	}
 }
+
+// An Ingress path carries a path and a backend, and loxilb-ingress applies no
+// filter. A rule's filters were left out without a word: the route was
+// accepted, and its response headers were not set, or its path not rewritten.
+// The rule is still served, and the route's status names what is not applied.
+func TestARouteSaysWhichFiltersItsIngressLeavesOut(t *testing.T) {
+	filter := func(t v1.HTTPRouteFilterType) v1.HTTPRouteFilter { return v1.HTTPRouteFilter{Type: t} }
+	withFilters := func(rule v1.HTTPRouteRule, filters ...v1.HTTPRouteFilter) v1.HTTPRouteRule {
+		rule.Filters = filters
+		return rule
+	}
+	a := backendRef("", "", "web-a")
+	perBackend := backendRef("", "", "web-a")
+	perBackend.Filters = []v1.HTTPRouteFilter{filter(v1.HTTPRouteFilterRequestHeaderModifier)}
+
+	tests := []struct {
+		name string
+		rule v1.HTTPRouteRule
+		want map[string]string
+		note string // "" for none
+	}{
+		{name: "a rule that sets response headers",
+			rule: withFilters(pathRule("/", a), filter(v1.HTTPRouteFilterResponseHeaderModifier)),
+			want: map[string]string{"/(Prefix)": "web-a"},
+			note: "rule 0 has filters (ResponseHeaderModifier), which its Ingress does not carry: they are not applied"},
+		{name: "each type once, the backendRef's too",
+			rule: withFilters(pathRule("/nim", perBackend), filter(v1.HTTPRouteFilterURLRewrite), filter(v1.HTTPRouteFilterURLRewrite)),
+			want: map[string]string{"/nim(Prefix)": "web-a"},
+			note: "rule 0 has filters (URLRewrite, RequestHeaderModifier), which"},
+		{name: "a rule that only redirects has no backend",
+			rule: withFilters(pathRule("/old"), filter(v1.HTTPRouteFilterRequestRedirect)),
+			want: map[string]string{},
+			note: "rule 0 has filters (RequestRedirect), which its Ingress does not carry, and no backend: it is not served"},
+		{name: "a rule without filters",
+			rule: pathRule("/", a),
+			want: map[string]string{"/(Prefix)": "web-a"}},
+		// Not this Ingress's to speak of: the InferencePool manager serves it.
+		{name: "a rule to an InferencePool",
+			rule: withFilters(pathRule("/v1", backendRef(inferencePoolGroup, inferencePoolKind, "pool")),
+				filter(v1.HTTPRouteFilterRequestHeaderModifier)),
+			want: map[string]string{}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, notes := ingressPaths(t, tc.rule)
+			if !mapsEqual(got, tc.want) {
+				t.Errorf("paths %v, want %v", got, tc.want)
+			}
+			if tc.note == "" && len(notes) > 0 {
+				t.Errorf("notes %q, want none", notes)
+			}
+			if tc.note != "" && !notesSay(notes, tc.note) {
+				t.Errorf("notes %q, want one saying %q", notes, tc.note)
+			}
+		})
+	}
+
+	// The route stays accepted: its rule is served.
+	route := sharingRoute("filtered", 0, "web-a", "/")
+	route.Spec.Rules[0].Filters = []v1.HTTPRouteFilter{filter(v1.HTTPRouteFilterResponseHeaderModifier)}
+	h := precedenceManager([]*v1.Gateway{webGateway()}, route)
+	_, parents := servedPaths(t, h, route)
+	if accepted, _, message := parentAccepted(parents[0]); !accepted || !strings.Contains(message, "has filters (ResponseHeaderModifier)") {
+		t.Errorf("Accepted = %v %q, want True naming the filter", accepted, message)
+	}
+}
