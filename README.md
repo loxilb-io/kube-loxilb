@@ -319,9 +319,10 @@ documented above can be set on a Gateway, HTTPRoute, TCPRoute or UDPRoute.
 An HTTPRoute is served through loxilb-ingress, which terminates HTTPS. With `--gatewayAPIDirectRoutes`,
 an HTTP listener whose peers are all loxilb-inference-gateway is served instead by host and path rules on
 the gateways themselves; these rules take none of the route's or the Gateway's annotations. Both run on
-loxilb-inference-gateway: loxilb-ingress on its v0.9.9.1 release, the direct rules on the release the peers
-run. These are its limits up to v0.9.9.2 (2026-11-26). v0.9.9.2 fixes three of them: direct rules on it
-no longer have them, and loxilb-ingress has them until it moves to that release.
+loxilb-inference-gateway: loxilb-ingress on the release its image is built on, which is v0.9.9.2 since
+its build of 2026-11-26 and v0.9.9.1 before, and the direct rules on the release the peers run. These
+are its limits up to v0.9.9.2 (2026-11-26). v0.9.9.2 fixes three of them, for the direct rules on it and
+for a loxilb-ingress built on it alike.
 
 - **Upgrade requests (WebSocket), before v0.9.9.2.** A request that asks to upgrade its connection is not
   routed by its host and path: it reaches the backend of one rule of its port, whichever route that rule is
@@ -330,8 +331,9 @@ no longer have them, and loxilb-ingress has them until it moves to that release.
   backend at all. v0.9.9.2 routes and forwards upgrade requests like any other.
 - **Wildcard hostnames, before v0.9.9.2.** A route hostname such as `*.example.com` is served by a direct
   rule only when every peer lists `wildcard_host` in its version features, as v0.9.9.2 does; otherwise the
-  route's status says it is left out. Through loxilb-ingress, such a rule is installed but matches no
-  request until loxilb-ingress runs on v0.9.9.2.
+  route's status says it is left out. Through a loxilb-ingress built on an earlier release, such a rule
+  is installed but matches no request. On v0.9.9.2 a host with one or more labels in front of the suffix
+  is routed, and through loxilb-ingress one with a single label is offered the listener's certificate.
 - **Chunked uploads.** On HTTP/1.1, a request body without `Content-Length` that is not JSON is held in a
   1 MiB buffer, and the connection is reset once it reaches about 972 KB. Bodies with `Content-Length`
   stream.
