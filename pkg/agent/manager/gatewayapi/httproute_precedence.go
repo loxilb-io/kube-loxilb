@@ -18,6 +18,7 @@ package gatewayapi
 
 import (
 	"fmt"
+	"strings"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -163,15 +164,87 @@ func (h *HTTPRouteManager) ingressPairOwners(assume *gatewayPort) pairOwners {
 	return owners
 }
 
+// directPair - a host and path the direct rules of a Gateway's port keep one
+// rule for.
+type directPair struct {
+	gateway types.NamespacedName
+	port    v1.PortNumber
+	host    string
+	path    string
+}
+
+// directClaims - the pairs the route asks the direct rules of its Gateways'
+// ports for: each host it has on a listener whose port the ingress service
+// does not carry, with each path its rules match. Whether a rule can be held
+// directly is not looked at. This is for queueing the routes a change may
+// move a pair between (enqueueCompetitors), where a pair too many is a route
+// read again for nothing; who has a pair is directRules' to say.
+func (h *HTTPRouteManager) directClaims(httpRoute *v1.HTTPRoute) []directPair {
+	var paths []string
+	for _, rule := range httpRoute.Spec.Rules {
+		// A rule without matches matches every path, as PathPrefix /.
+		if len(rule.Matches) == 0 {
+			paths = append(paths, "/")
+		}
+		for _, match := range rule.Matches {
+			path := "/"
+			if match.Path != nil && match.Path.Value != nil {
+				path = *match.Path.Value
+			}
+			paths = append(paths, normalizePath(path))
+		}
+	}
+
+	attaching := attachingRoute{Kind: kindHTTPRoute, Namespace: httpRoute.Namespace, Hostnames: httpRoute.Spec.Hostnames}
+	nsLabels := h.namespaceLabels()
+	var claims []directPair
+	for _, parentRef := range httpRoute.Spec.ParentRefs {
+		namespace, gwName, ok := gatewayOf(httpRoute.Namespace, parentRef)
+		if !ok {
+			continue
+		}
+		gw, err := h.gatewayLister.Gateways(namespace).Get(gwName)
+		if err != nil || !h.servesGateway(gw) {
+			continue
+		}
+		ingressPorts := h.ingressPortsOf(gw)
+		if ingressPorts == nil {
+			continue
+		}
+		gateway := types.NamespacedName{Namespace: gw.Namespace, Name: gw.Name}
+		for _, la := range attachRoute(gw, parentRef, attaching, nsLabels).Listeners {
+			if ingressPorts[la.Listener.Port] {
+				continue
+			}
+			hosts, ok := servedHostnames(gw, la.Listener, la.Hostnames)
+			if !ok {
+				continue
+			}
+			if hosts == nil {
+				hosts = []v1.Hostname{""}
+			}
+			for _, host := range hosts {
+				for _, path := range paths {
+					claims = append(claims, directPair{gateway: gateway, port: la.Listener.Port, host: strings.ToLower(string(host)), path: path})
+				}
+			}
+		}
+	}
+	return claims
+}
+
 // enqueueCompetitors - queue the other routes that ask for a pair one of
-// routes asks for: a route that comes may take a pair from them, and one that
-// changes or goes may leave them one. routes are the old and new objects of an
-// event, which need not be in the lister any more.
+// routes asks for, of an Ingress or of the direct rules: a route that comes
+// may take a pair from them, and one that changes or goes may leave them one.
+// Each says in its status which pairs another route has, so it is read again
+// also where the rules are not its manager's to write. routes are the old and
+// new objects of an event, which need not be in the lister any more.
 //
 // A Gateway that changes queues its own routes; one on another Gateway that
 // asks for a pair its routes have waits for its own next event.
 func (h *HTTPRouteManager) enqueueCompetitors(routes ...*v1.HTTPRoute) {
 	pairs := map[ingressPair]bool{}
+	direct := map[directPair]bool{}
 	self := map[types.NamespacedName]bool{}
 	for _, route := range routes {
 		if route == nil {
@@ -181,8 +254,11 @@ func (h *HTTPRouteManager) enqueueCompetitors(routes ...*v1.HTTPRoute) {
 		for _, c := range h.ingressClaims(route, nil) {
 			pairs[c.pair] = true
 		}
+		for _, p := range h.directClaims(route) {
+			direct[p] = true
+		}
 	}
-	if len(pairs) == 0 {
+	if len(pairs) == 0 && len(direct) == 0 {
 		return
 	}
 
@@ -195,11 +271,27 @@ func (h *HTTPRouteManager) enqueueCompetitors(routes ...*v1.HTTPRoute) {
 		if self[types.NamespacedName{Namespace: other.Namespace, Name: other.Name}] {
 			continue
 		}
-		for _, c := range h.ingressClaims(other, nil) {
+		if h.asksForOneOf(other, pairs, direct) {
+			h.queue.Add(HTTPRouteQueueEntry{other.Namespace, other.Name})
+		}
+	}
+}
+
+// asksForOneOf - whether route asks for one of the pairs.
+func (h *HTTPRouteManager) asksForOneOf(route *v1.HTTPRoute, pairs map[ingressPair]bool, direct map[directPair]bool) bool {
+	if len(pairs) > 0 {
+		for _, c := range h.ingressClaims(route, nil) {
 			if pairs[c.pair] {
-				h.queue.Add(HTTPRouteQueueEntry{other.Namespace, other.Name})
-				break
+				return true
 			}
 		}
 	}
+	if len(direct) > 0 {
+		for _, p := range h.directClaims(route) {
+			if direct[p] {
+				return true
+			}
+		}
+	}
+	return false
 }

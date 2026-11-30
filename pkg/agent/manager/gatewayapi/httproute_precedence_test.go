@@ -6,7 +6,9 @@ import (
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	corev1lister "k8s.io/client-go/listers/core/v1"
 
 	v1 "sigs.k8s.io/gateway-api/apis/v1"
 )
@@ -214,6 +216,56 @@ func TestTheRoutesAPairIsKeptFromAreQueuedWhenItMoves(t *testing.T) {
 	h.enqueueCompetitors(old, moved)
 	if got := drained(h.queue); !mapsEqual(got, map[HTTPRouteQueueEntry]bool{{"llm", "young"}: true}) {
 		t.Errorf("queued %v, want young only", got)
+	}
+}
+
+// A port served by direct rules has no Ingress to ask for a pair, and its
+// rules are the Gateway manager's to write; the routes still say in their
+// status which pairs another route has. So a route there is queued as well
+// when the route it shares a pair with comes, changes or goes.
+func TestRoutesOnADirectPortAreQueuedWhenAPairMoves(t *testing.T) {
+	onHTTP := func(r *v1.HTTPRoute) {
+		r.Spec.ParentRefs[0].SectionName = sectionPtr("http")
+	}
+	old := directRoute("old", 20, hostnames("shop.example.com"), "/api", onHTTP)
+	young := directRoute("young", 1, hostnames("shop.example.com"), "/api/", onHTTP)
+	apart := directRoute("apart", 1, hostnames("shop.example.com"), "/elsewhere", onHTTP)
+	otherHost := directRoute("other-host", 1, hostnames("blog.example.com"), "/api", onHTTP)
+
+	// The ingress service carries 443 only: 80 is with the direct rules.
+	ingressService := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Namespace: "infra", Name: "gw-ingress-service"},
+		Spec: corev1.ServiceSpec{Ports: []corev1.ServicePort{{Port: 443}}}}
+	manager := func(routes ...*v1.HTTPRoute) *HTTPRouteManager {
+		h := precedenceManager([]*v1.Gateway{directGateway()}, routes...)
+		h.namespaceLister = corev1lister.NewNamespaceLister(newIndexer(namespace("apps", nil), namespace("infra", nil)))
+		h.serviceLister = corev1lister.NewServiceLister(newIndexer(ingressService))
+		h.directPeers = gatewayPeers
+		return h
+	}
+	wantYoung := map[HTTPRouteQueueEntry]bool{{"apps", "young"}: true}
+
+	// old is gone from the lister, as it is when its delete is handled.
+	h := manager(young, apart, otherHost)
+	h.enqueueCompetitors(old)
+	if got := drained(h.queue); !mapsEqual(got, wantYoung) {
+		t.Errorf("old gone: queued %v, want young only", got)
+	}
+
+	// old comes to ask for the pair: it did not before.
+	before := directRoute("old", 20, hostnames("shop.example.com"), "/before", onHTTP)
+	h = manager(old, young, apart, otherHost)
+	h.enqueueCompetitors(before, old)
+	if got := drained(h.queue); !mapsEqual(got, wantYoung) {
+		t.Errorf("old asks for the pair: queued %v, want young only", got)
+	}
+
+	// With the port on the ingress service the pair is its Ingress's, and
+	// the route is queued for that.
+	ingressService.Spec.Ports = append(ingressService.Spec.Ports, corev1.ServicePort{Port: 80})
+	h = manager(young, apart, otherHost)
+	h.enqueueCompetitors(old)
+	if got := drained(h.queue); !mapsEqual(got, wantYoung) {
+		t.Errorf("old gone, the port on the ingress service: queued %v, want young only", got)
 	}
 }
 
