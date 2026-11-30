@@ -215,6 +215,49 @@ type directCandidate struct {
 	match     int
 }
 
+// pairPrecedes - whether c has the host and path it and o ask for.
+//
+// Between routes the oldest has it, then namespace and name, as the spec
+// orders routes whose matches tie - whatever the match types. The spec has an
+// Exact match before a PathPrefix one, each with its own requests; with one
+// rule for the pair, an Exact match that went first would take from an older
+// route's PathPrefix every longer path too, which no rule would then serve.
+// So a route keeps the pairs it has when another comes.
+//
+// Of one route's matches a PathPrefix goes first, as its rule serves the
+// Exact match's path as well and leaves no request of the route without a
+// backend; then the rule's order.
+func (c directCandidate) pairPrecedes(o directCandidate) bool {
+	if !c.created.Equal(&o.created) {
+		return c.created.Before(&o.created)
+	}
+	if c.rule.route != o.rule.route {
+		return c.rule.route.String() < o.rule.route.String()
+	}
+	if c.rule.exact != o.rule.exact {
+		return !c.rule.exact
+	}
+	if c.ruleIndex != o.ruleIndex {
+		return c.ruleIndex < o.ruleIndex
+	}
+	return c.match < o.match
+}
+
+// servesAs - whether c's rule serves what o, of the same route and pair, asks
+// for: to the same backend, and every path o matches - a PathPrefix serves an
+// Exact match's path too.
+func (c directCandidate) servesAs(o directCandidate) bool {
+	return c.rule.backend == o.rule.backend && c.rule.backendPort == o.rule.backendPort &&
+		c.rule.invalidBackend == o.rule.invalidBackend && (c.rule.exact == o.rule.exact || !c.rule.exact)
+}
+
+func (c directCandidate) describe() string {
+	if c.rule.exact {
+		return fmt.Sprintf("an Exact match of rule %d", c.ruleIndex)
+	}
+	return fmt.Sprintf("a PathPrefix match of rule %d", c.ruleIndex)
+}
+
 // normalizePath - a path as Gateway API matches it, without a trailing slash.
 // The gateway's lookup shortens a request path at slashes, so a rule with one
 // would take a request for that very path alone: a PathPrefix /api/ would not
@@ -238,12 +281,11 @@ func normalizePath(p string) string {
 // What a rule cannot hold yet is left out, not served more broadly: a match
 // on headers, query or method, a filter, more than one backend with weight,
 // a regular expression path, and a wildcard hostname unless the peers route
-// by one (in.wildcardHosts). Two routes asking for the
-// same host and path - Exact and Prefix alike, since the gateway keeps one
-// endpoint pool for a pair - go by the spec's precedence: an Exact match,
-// then the oldest route, then namespace and name, then the rule's order.
-// Every rule of a port shares one backend protocol, the one its first rule
-// has.
+// by one (in.wildcardHosts).
+//
+// The gateway keeps one rule for a host and path, Exact and Prefix alike, so
+// of the matches asking for a pair one is served (pairPrecedes). Every rule
+// of a port shares one backend protocol, the one its first rule has.
 func directRules(gw *v1.Gateway, port v1.PortNumber, in directInputs) ([]directRule, directRefusals) {
 	refusals := directRefusals{}
 	var candidates []directCandidate
@@ -349,35 +391,23 @@ func directRules(gw *v1.Gateway, port v1.PortNumber, in directInputs) ([]directR
 		}
 	}
 
-	precedes := func(a, b directCandidate) bool {
-		if a.rule.exact != b.rule.exact {
-			return a.rule.exact
-		}
-		if !a.created.Equal(&b.created) {
-			return a.created.Before(&b.created)
-		}
-		if a.rule.route != b.rule.route {
-			return a.rule.route.String() < b.rule.route.String()
-		}
-		if a.ruleIndex != b.ruleIndex {
-			return a.ruleIndex < b.ruleIndex
-		}
-		return a.match < b.match
-	}
 	sort.SliceStable(candidates, func(i, j int) bool {
 		if candidates[i].rule.key() != candidates[j].rule.key() {
 			return candidates[i].rule.key() < candidates[j].rule.key()
 		}
-		return precedes(candidates[i], candidates[j])
+		return candidates[i].pairPrecedes(candidates[j])
 	})
 
 	var winners []directCandidate
 	for _, c := range candidates {
 		if len(winners) > 0 && winners[len(winners)-1].rule.key() == c.rule.key() {
-			w := winners[len(winners)-1].rule
-			if w.route != c.rule.route || w.backend != c.rule.backend || w.backendPort != c.rule.backendPort ||
-				w.exact != c.rule.exact || w.invalidBackend != c.rule.invalidBackend {
-				refusals.add(c.rule.route, "host %q and path %q are served for route %s", c.rule.host, c.rule.path, w.route)
+			w := winners[len(winners)-1]
+			switch {
+			case w.rule.route != c.rule.route:
+				refusals.add(c.rule.route, "host %q and path %q are served for route %s", c.rule.host, c.rule.path, w.rule.route)
+			case !w.servesAs(c):
+				refusals.add(c.rule.route, "host %q and path %q are served as %s, not as %s: the gateway keeps one rule for a host and path",
+					c.rule.host, c.rule.path, w.describe(), c.describe())
 			}
 			continue
 		}

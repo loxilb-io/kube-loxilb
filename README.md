@@ -319,9 +319,10 @@ documented above can be set on a Gateway, HTTPRoute, TCPRoute or UDPRoute.
 An HTTPRoute is served through loxilb-ingress, which terminates HTTPS. With `--gatewayAPIDirectRoutes`,
 an HTTP listener whose peers are all loxilb-inference-gateway is served instead by host and path rules on
 the gateways themselves; these rules take none of the route's or the Gateway's annotations. Both run on
-loxilb-inference-gateway: loxilb-ingress on its v0.9.9.1 release, the direct rules on the release the peers
-run. These are its limits up to v0.9.9.2 (2026-11-26). v0.9.9.2 fixes three of them: direct rules on it
-no longer have them, and loxilb-ingress has them until it moves to that release.
+loxilb-inference-gateway: loxilb-ingress on the release its image is built on, which is v0.9.9.2 since
+its build of 2026-11-26 and v0.9.9.1 before, and the direct rules on the release the peers run. These
+are its limits up to v0.9.9.2 (2026-11-26). v0.9.9.2 fixes three of them, for the direct rules on it and
+for a loxilb-ingress built on it alike.
 
 - **Upgrade requests (WebSocket), before v0.9.9.2.** A request that asks to upgrade its connection is not
   routed by its host and path: it reaches the backend of one rule of its port, whichever route that rule is
@@ -330,8 +331,9 @@ no longer have them, and loxilb-ingress has them until it moves to that release.
   backend at all. v0.9.9.2 routes and forwards upgrade requests like any other.
 - **Wildcard hostnames, before v0.9.9.2.** A route hostname such as `*.example.com` is served by a direct
   rule only when every peer lists `wildcard_host` in its version features, as v0.9.9.2 does; otherwise the
-  route's status says it is left out. Through loxilb-ingress, such a rule is installed but matches no
-  request until loxilb-ingress runs on v0.9.9.2.
+  route's status says it is left out. Through a loxilb-ingress built on an earlier release, such a rule
+  is installed but matches no request. On v0.9.9.2 a host with one or more labels in front of the suffix
+  is routed, and through loxilb-ingress one with a single label is offered the listener's certificate.
 - **Chunked uploads.** On HTTP/1.1, a request body without `Content-Length` that is not JSON is held in a
   1 MiB buffer, and the connection is reset once it reaches about 972 KB. Bodies with `Content-Length`
   stream.
@@ -345,21 +347,29 @@ no longer have them, and loxilb-ingress has them until it moves to that release.
 - **Host case, before v0.9.9.2.** Hosts compare case-sensitively: a request whose `Host` has upper-case
   letters gets 503. v0.9.9.2 compares them without case. kube-loxilb writes rule hosts in lower case.
 
-Two routes that ask for one host and path get it in Gateway API's order: an Exact match first, then the
-oldest route, then namespace and name. The other route leaves the pair out, and its status names the
-route the pair is served for. Through loxilb-ingress, the routes of every Gateway are weighed together:
-loxilb-ingress serves the Ingresses of all Gateways on one HTTP port and one HTTPS port, whatever the
-Gateway's address. So a route of one Gateway can take a host and path from a route of another, and
-requests for it to either Gateway reach the first route's backend.
+The gateway keeps one rule for a host and path, so an Exact and a PathPrefix match of one path are not
+both served. Two routes that ask for one host and path, with whichever match, get it by age: the oldest
+route has it, then namespace and name, as Gateway API orders routes whose matches tie. A younger route's
+Exact match does not go first, as it would in Gateway API: it would take the longer paths of the older
+route's PathPrefix with it, and nothing would serve them. The other route leaves the pair out, and its
+status names the route the pair is served for. Through loxilb-ingress, the routes of every Gateway are
+weighed together: loxilb-ingress serves the Ingresses of all Gateways on one HTTP port and one HTTPS
+port, whatever the Gateway's address. So a route of one Gateway can take a host and path from a route of
+another, and requests for it to either Gateway reach the first route's backend. With a loxilb-ingress
+built before 2026-11-30, a host and path that passes between two routes whose matches differ in type can
+be left answering 503 with its rule installed; later builds wait for the other route's rule to go first.
 
-One route's Ingress asks loxilb-ingress for each of its paths once, as the gateway keeps one rule for a
-host and path. An Ingress path carries a path and one backend: through loxilb-ingress, a match's headers,
-query parameters and method are not matched, and a rule's filters are not applied. So of the matches
-for one path, an Exact one is served first, then one without headers, query parameters or method, then
-the first by the rules' order; the longer paths of a PathPrefix left out for an Exact match go to a
-shorter path. A PathPrefix that ends in `/` is sent without it, as Gateway API matches it. A rule that
-splits its traffic sends all of it to its backend with the largest weight, the first on a tie; a backend
-of weight 0 gets none. The route's status says what is left out.
+Of one route's matches for one path, one is served as well: a PathPrefix match rather than an Exact one,
+then the first by the rules' order. The PathPrefix's rule serves the Exact match's path too, with the
+PathPrefix's backend, so no request of the route is left without one.
+
+One route's Ingress asks loxilb-ingress for each of its paths once. An Ingress path carries a path and
+one backend: through loxilb-ingress, a match's headers, query parameters and method are not matched, and
+a rule's filters are not applied. So of the matches for one path, one without headers, query parameters
+or method is served first there, then a PathPrefix one, then the first by the rules' order. A PathPrefix
+that ends in `/` is sent without it, as Gateway API matches it. A rule that splits its traffic sends all
+of it to its backend with the largest weight, the first on a tie; a backend of weight 0 gets none. The
+route's status says what is left out.
 
 ### Inference Extension (InferencePool)
 

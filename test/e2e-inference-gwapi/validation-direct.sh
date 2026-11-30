@@ -993,12 +993,13 @@ check "Ingresses for dup.example.com, the routes gone" "$(dup_ingresses)" ""
 echo "=== D17. one route asks for a path twice on the HTTPS listener ==="
 # loxilb-ingress makes a gateway rule of each Ingress path, and the gateway
 # keeps one for a host and path, Exact and PathPrefix alike. So the route's
-# Ingress has each path once: the Exact /x of rule 1 rather than the PathPrefix
-# of rule 0, /t for the PathPrefix /t/ (which, sent with its slash, took /t/
-# alone), and for the rule that splits its traffic its first backend. Builds
-# before this one asked for /x twice and for / once for each backend:
-# loxilb-ingress kept one of each, served /x by the PathPrefix, and finding
-# rules missing made them all again every time it handled the Ingress.
+# Ingress has each path once: the PathPrefix /x of rule 0 rather than the Exact
+# one of rule 1, as its rule serves /x as well as the paths under it; /t for
+# the PathPrefix /t/ (which, sent with its slash, took /t/ alone); and for the
+# rule that splits its traffic its first backend. Builds before #292 asked for
+# /x twice and for / once for each backend: loxilb-ingress before its build of
+# 2026-11-30 kept one of each, whichever it sent last, and finding rules
+# missing made them all again every time it handled the Ingress.
 kubectl apply -f - >/dev/null <<'YAML'
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
@@ -1020,17 +1021,17 @@ inr_paths() {
   kubectl -n web get ingress -o json | jq -r '[.items[] | select(.metadata.annotations["parent-http-route"] == "inroute")
     | .spec.rules[] | .http.paths[] | "\(.path)(\(.pathType))->\(.backend.service.name)"] | sort | join(",")'
 }
-inr_served() { [[ "$(inr_body /x)" == web-a && "$(inr_body /t/s)" == web-b ]]; }
+inr_served() { [[ "$(inr_body /x/s)" == web-b && "$(inr_body /t/s)" == web-b ]]; }
 poll 60 inr_served
-check "the route's Ingress has each path once" "$(inr_paths)" "/(Prefix)->web-a,/t(Prefix)->web-b,/x(Exact)->web-a"
+check "the route's Ingress has each path once" "$(inr_paths)" "/(Prefix)->web-a,/t(Prefix)->web-b,/x(Prefix)->web-b"
 INR=$(route_cond inroute Accepted)
-[[ "$INR" == True/Accepted/* && "$INR" == *'served as an Exact match of rule 1, not as a PathPrefix match of rule 0'* &&
+[[ "$INR" == True/Accepted/* && "$INR" == *'served as a PathPrefix match of rule 0, not as an Exact match of rule 1'* &&
   "$INR" == *'rule 3 splits its traffic'* ]] &&
   ok "the route is accepted, and says what its Ingress leaves out" || bad "the route is accepted, and says what its Ingress leaves out" "$INR"
 INR_SINCE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-# /x/s is the PathPrefix /x's in Gateway API, left out for the Exact match:
-# the shorter / has it.
-declare -A INR_WANT=([/x]=web-a [/x/s]=web-a [/t]=web-b [/t/s]=web-b [/]=web-a)
+# /x is the Exact match's in Gateway API, left out for the PathPrefix, whose
+# rule has it.
+declare -A INR_WANT=([/x]=web-b [/x/s]=web-b [/t]=web-b [/t/s]=web-b [/]=web-a)
 INR_WRONG=0; INR_N=0; INR_END=$((SECONDS + 40))
 while ((SECONDS < INR_END)); do
   for p in "${!INR_WANT[@]}"; do
@@ -1047,6 +1048,100 @@ kubectl -n web delete httproute inroute >/dev/null
 inr_gone() { [[ -z "$(inr_paths)" ]]; }
 poll 30 inr_gone
 check "the route's Ingress, the route gone" "$(inr_paths)" ""
+
+echo "=== D18. an older route keeps a path a younger one asks for with another match ==="
+# The gateway keeps one rule for a host and path, so of an Exact and a
+# PathPrefix match of one path in two routes one is served: the older route's,
+# whichever match it has, by direct rules on the HTTP listener and through
+# loxilb-ingress on the HTTPS one alike. Builds before this one put the Exact
+# match first, as Gateway API orders matches that each have their requests:
+# a younger route's Exact /y took the path from an older route's PathPrefix,
+# and with it /y/s, which nothing served then. Each route says in its status
+# which path another has, also on the HTTP listener, where its rules are the
+# Gateway's to write: there a route was not looked at again when another took
+# its path or left it one, and its status stayed as it was.
+xt_route() { # <name> <listener> then, for each rule, <match type> <path> <backend>
+  local name=$1 listener=$2 rules=""
+  shift 2
+  while (($# >= 3)); do
+    rules+="    - matches: [{path: {type: $1, value: $2}}]"$'\n'"      backendRefs: [{name: $3, port: 80}]"$'\n'
+    shift 3
+  done
+  kubectl apply -f - >/dev/null <<YAML
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: {name: $name, namespace: web}
+spec:
+  parentRefs: [{name: direct-gw, sectionName: $listener}]
+  hostnames: [xt-$listener.example.com]
+  rules:
+$rules
+YAML
+}
+xt_body() { # <listener> <path> -> the backend that answers, or the status code
+  local out
+  if [[ $1 == https ]]; then
+    out=$(curl -sk --max-time 3 -w '\n%{http_code}' --resolve "xt-https.example.com:$TLS_PORT:$VIP" "https://xt-https.example.com:$TLS_PORT$2")
+  else
+    out=$(curl -s --max-time 3 -w '\n%{http_code}' -H "Host: xt-http.example.com" "http://$VIP:$PORT$2")
+  fi
+  case "$out" in web-a-*) echo web-a ;; web-b-*) echo web-b ;; *) tail -1 <<<"$out" ;; esac
+}
+xt_is() { [[ "$(xt_body "$1" "$2")" == "$3" ]]; } # <listener> <path> <answer>
+xt_left_out() { [[ "$(route_cond "$1" Accepted)" == False/UnsupportedValue/*"served for route web/$2"* ]]; } # <route> <the route that has its path>
+xt_whole() { local c; c=$(route_cond "$1" Accepted); [[ "$c" == True/Accepted/* && "$c" != *'served for route'* ]]; } # <route>
+for L in http https; do
+  # The oldest route asks for /keep only; the younger one's Exact /y is alone.
+  xt_route "xt-first-$L" "$L" PathPrefix /keep web-a
+  poll 60 xt_is "$L" /keep web-a
+  # A creationTimestamp has whole seconds: the next route is younger by one.
+  sleep 2
+  xt_route "xt-exact-$L" "$L" Exact /y web-b
+  poll 60 xt_is "$L" /y web-b || bad "$L: the Exact /y alone is served" "'$(xt_body "$L" /y)'"
+
+  # The older route comes to ask for /y as a PathPrefix: it has it now.
+  xt_route "xt-first-$L" "$L" PathPrefix /keep web-a PathPrefix /y web-a
+  poll 60 xt_is "$L" /y web-a
+  XT_A=0; XT_N=0; XT_END=$((SECONDS + 5))
+  while ((SECONDS < XT_END)); do
+    for p in /y /y/s; do XT_N=$((XT_N + 1)); xt_is "$L" "$p" web-a && XT_A=$((XT_A + 1)); done
+    sleep 0.2
+  done
+  check "$L: /y and /y/s reach the older route's PathPrefix backend, of $XT_N requests over 5 s" "$XT_A" "$XT_N"
+  poll 30 xt_left_out "xt-exact-$L" "xt-first-$L"
+  xt_left_out "xt-exact-$L" "xt-first-$L" && ok "$L: the younger route says its path is the older one's" ||
+    bad "$L: the younger route says its path is the older one's" "$(route_cond "xt-exact-$L" Accepted)"
+  xt_whole "xt-first-$L" && ok "$L: the older route is accepted, with nothing left out" ||
+    bad "$L: the older route is accepted, with nothing left out" "$(route_cond "xt-first-$L" Accepted)"
+
+  # The older route goes: the Exact match has /y, and nothing has /y/s.
+  kubectl -n web delete httproute "xt-first-$L" >/dev/null
+  poll 60 xt_is "$L" /y web-b
+  check "$L: the older route gone, /y reaches the Exact match's backend" "$(xt_body "$L" /y)" "web-b"
+  check "$L: and /y/s, which the Exact match does not have, is answered" "$(xt_body "$L" /y/s)" "503"
+  poll 30 xt_whole "xt-exact-$L"
+  xt_whole "xt-exact-$L" && ok "$L: the route that has the path now says so" ||
+    bad "$L: the route that has the path now says so" "$(route_cond "xt-exact-$L" Accepted)"
+
+  # A younger PathPrefix does not take /y from the Exact match either, and
+  # has it once that route goes.
+  sleep 2
+  xt_route "xt-late-$L" "$L" PathPrefix /y web-a
+  poll 30 xt_left_out "xt-late-$L" "xt-exact-$L"
+  xt_left_out "xt-late-$L" "xt-exact-$L" && ok "$L: a younger PathPrefix says the path is the Exact match's route's" ||
+    bad "$L: a younger PathPrefix says the path is the Exact match's route's" "$(route_cond "xt-late-$L" Accepted)"
+  check "$L: /y still reaches the Exact match's backend" "$(xt_body "$L" /y)" "web-b"
+  kubectl -n web delete httproute "xt-exact-$L" >/dev/null
+  poll 60 xt_is "$L" /y/s web-a
+  check "$L: that route gone, /y and /y/s reach the PathPrefix's backend" "$(xt_body "$L" /y),$(xt_body "$L" /y/s)" "web-a,web-a"
+  poll 30 xt_whole "xt-late-$L"
+  xt_whole "xt-late-$L" && ok "$L: and its route says it has the path" ||
+    bad "$L: and its route says it has the path" "$(route_cond "xt-late-$L" Accepted)"
+  kubectl -n web delete httproute "xt-late-$L" >/dev/null
+done
+xt_gone() { [[ "$(xt_body http /y)" == 503 && "$(xt_body https /y)" == 503 ]]; }
+poll 30 xt_gone
+check "the HTTP port stays with the direct routes" "$(ingress_ports_are "$TLS_PORT" && echo yes)" "yes"
 
 echo
 if [[ $fails -eq 0 ]]; then

@@ -77,8 +77,9 @@ func notesSay(notes []string, want string) bool {
 // keeps one for a host and path, Exact and PathPrefix alike. A route that
 // asked its Ingress for one path twice was served by whichever rule
 // loxilb-ingress sent last, and loxilb-ingress, finding a rule missing, made
-// them all again each time it looked. The Ingress has the path once, by the
-// spec's precedence, and the route's status says what was left out.
+// them all again each time it looked. The Ingress has the path once - a match
+// without conditions first, then a PathPrefix, which serves an Exact match's
+// path as well - and the route's status says what was left out.
 func TestARouteAsksItsIngressForAPathOnce(t *testing.T) {
 	a, b := backendRef("", "", "web-a"), backendRef("", "", "web-b")
 	tests := []struct {
@@ -89,8 +90,19 @@ func TestARouteAsksItsIngressForAPathOnce(t *testing.T) {
 	}{
 		{name: "an Exact and a PathPrefix match of one path",
 			rules: []v1.HTTPRouteRule{pathRule("/x", b), pathRule("/x=", a)},
+			want:  map[string]string{"/x(Prefix)": "web-b"},
+			note:  `path "/x" is served as a PathPrefix match of rule 0, not as an Exact match of rule 1`},
+		{name: "the PathPrefix also when the Exact match comes first",
+			rules: []v1.HTTPRouteRule{pathRule("/x=", a), pathRule("/x", b)},
+			want:  map[string]string{"/x(Prefix)": "web-b"},
+			note:  `path "/x" is served as a PathPrefix match of rule 1, not as an Exact match of rule 0`},
+		{name: "an Exact and a PathPrefix match to one backend",
+			rules: []v1.HTTPRouteRule{pathRule("/x=", a), pathRule("/x", a)},
+			want:  map[string]string{"/x(Prefix)": "web-a"}},
+		{name: "an Exact match without conditions before a PathPrefix with them",
+			rules: []v1.HTTPRouteRule{pathRule("?/x", b), pathRule("/x=", a)},
 			want:  map[string]string{"/x(Exact)": "web-a"},
-			note:  `path "/x" is served as an Exact match of rule 1, not as a PathPrefix match of rule 0`},
+			note:  `path "/x" is served as an Exact match of rule 1, not as a PathPrefix match on headers, query parameters or method of rule 0`},
 		{name: "two rules for one path",
 			rules: []v1.HTTPRouteRule{pathRule("/x", a), pathRule("/x", b)},
 			want:  map[string]string{"/x(Prefix)": "web-a"},
@@ -170,19 +182,23 @@ func TestARuleThatSplitsItsTrafficGetsOneBackend(t *testing.T) {
 	}
 }
 
-// A route's claim on a pair is the path its Ingress keeps: one with an Exact
-// and a PathPrefix match of /x claims it as Exact, ahead of an older route's
-// PathPrefix.
-func TestARouteClaimsAPairAsItsIngressKeepsIt(t *testing.T) {
+// A route's claim on a pair does not depend on how its Ingress asks for the
+// path: a younger route with an Exact match of /x, which took the pair from an
+// older route's PathPrefix once, leaves it where it is.
+func TestARouteClaimsAPairWhateverItsMatch(t *testing.T) {
 	old := sharingRoute("old", 0, "web-a", "/x")
-	young := sharingRoute("young", 1, "web-b", "/x", "/x=")
+	young := sharingRoute("young", 1, "web-b", "/x=", "/y")
 	h := precedenceManager([]*v1.Gateway{webGateway()}, old, young)
 
-	got, _ := servedPaths(t, h, young)
-	if got["http shop.example.com|/x"] != "web-b" {
-		t.Errorf("younger route serves %v, want /x on HTTP", got)
+	if got, _ := servedPaths(t, h, old); got["http shop.example.com|/x"] != "web-a" || got["https shop.example.com|/x"] != "web-a" {
+		t.Errorf("older route serves %v, want /x on both listeners", got)
 	}
-	if got, _ := servedPaths(t, h, old); got["http shop.example.com|/x"] != "" {
-		t.Errorf("older route serves %v, want /x left to the younger one's Exact match", got)
+	got, parents := servedPaths(t, h, young)
+	want := map[string]string{"http shop.example.com|/y": "web-b", "https shop.example.com|/y": "web-b"}
+	if !mapsEqual(got, want) {
+		t.Errorf("younger route serves %v, want %v", got, want)
+	}
+	if accepted, _, message := parentAccepted(parents[0]); !accepted || !strings.Contains(message, `path "/x" are served for route llm/old`) {
+		t.Errorf("younger route Accepted = %v %q, want True naming llm/old for /x", accepted, message)
 	}
 }
