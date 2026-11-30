@@ -1143,6 +1143,175 @@ xt_gone() { [[ "$(xt_body http /y)" == 503 && "$(xt_body https /y)" == 503 ]]; }
 poll 30 xt_gone
 check "the HTTP port stays with the direct routes" "$(ingress_ports_are "$TLS_PORT" && echo yes)" "yes"
 
+echo "=== D19. the Gateway and the routes of Run:ai ==="
+# Run:ai in its Gateway API mode makes HTTPRoutes for a Gateway its user has
+# made: three HTTPS listeners on one port - the cluster domain, every host
+# under it for the workloads, and every host under its inference domain - with
+# a certificate each in the Gateway's namespace, and routes without a
+# sectionName in other namespaces (fixtures/runai.yaml). All of it goes
+# through loxilb-ingress. What the gateways under it do not do yet is noted:
+# they set no response header, rewrite no path, and add no X-Forwarded-For.
+RAI=rai.example.com
+RAI_PORT=443
+rai_backend() { # <namespace> <name> <service port> - an echo backend (fixtures/echo-serve.sh)
+  kubectl create namespace "$1" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  kubectl -n "$1" create configmap echo --from-file=serve.sh="$HERE/fixtures/echo-serve.sh" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  kubectl apply -f - >/dev/null <<YAML
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: $2, namespace: $1}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: $2}}
+  template:
+    metadata: {labels: {app: $2}}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: server
+          image: $NETTEST_IMAGE
+          imagePullPolicy: IfNotPresent
+          env: [{name: SVC, value: "$2"}]
+          command: ["socat", "tcp-l:8000,fork,reuseaddr", "exec:/bin/bash /scripts/serve.sh"]
+          readinessProbe: {tcpSocket: {port: 8000}, periodSeconds: 1}
+          volumeMounts: [{name: scripts, mountPath: /scripts}]
+      volumes: [{name: scripts, configMap: {name: echo}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: $2, namespace: $1}
+spec:
+  selector: {app: $2}
+  ports: [{port: $3, targetPort: 8000}]
+YAML
+}
+rai_cert() { # <secret> <host> - a certificate for host in the Gateway's namespace
+  local dir
+  dir=$(mktemp -d)
+  openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=$2" -addext "subjectAltName=DNS:$2" \
+    -keyout "$dir/key" -out "$dir/crt" >/dev/null 2>&1
+  kubectl -n runai create secret tls "$1" --cert="$dir/crt" --key="$dir/key" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  rm -rf "$dir"
+}
+# Service ports differ from the pods' 8000, as Kourier's 80 does from 8080.
+rai_backend runai cluster-api 4190
+rai_backend runai-backend traefik 8080
+rai_backend knative-serving kourier 80
+rai_backend runai-proj1 wl 8888
+rai_backend runai-proj1 nim 9000
+rai_cert runai-cluster-domain-tls-secret "$RAI"
+rai_cert runai-cluster-domain-star-tls-secret "*.$RAI"
+rai_cert runai-cluster-inference-tls-secret "*.runai-inference.$RAI"
+kubectl apply -f "$HERE/fixtures/runai.yaml" >/dev/null
+
+rai() { # <host> <path> [curl arguments] - the answer of the backend it reaches
+  local host=$1 path=$2
+  shift 2
+  curl -sk --max-time 10 --resolve "$host:$RAI_PORT:$VIP" "$@" "https://$host:$RAI_PORT$path"
+}
+rai_code() { rai "$1" "$2" -o /dev/null -w '%{http_code}'; }
+rai_svc() { rai "$@" | sed -n 's/^svc=//p'; }
+rai_cond() { # <namespace> <route> <type> -> status/reason/message of this controller's condition
+  kubectl -n "$1" get httproute "$2" -o json |
+    jq -r --arg t "$3" '.status.parents[]? | select(.controllerName=="loxilb.io/loxilb")
+                        | .conditions[]? | select(.type==$t) | "\(.status)/\(.reason)/\(.message)"' | head -1
+}
+rai_served() {
+  [[ "$(rai_svc "$RAI" /)" == traefik && "$(rai_svc "$RAI" /cluster-api/v1)" == cluster-api &&
+    "$(rai_svc "proj1-wl.$RAI" /)" == wl && "$(rai_svc "$RAI" /proj1/nim/v1)" == nim &&
+    "$(rai_svc "svc1-ns1.runai-inference.$RAI" /)" == kourier ]]
+}
+poll 120 rai_served || bad "Run:ai's routes are served" "$(rai_svc "$RAI" /),$(rai_svc "proj1-wl.$RAI" /),$(rai_svc "svc1-ns1.runai-inference.$RAI" /)"
+
+# Run:ai's installer waits for the Gateway, and its operator for the cluster
+# API's route.
+RAI_GW=$(kubectl -n runai get gateway runai-gw -o json)
+check "the Gateway is accepted and programmed" \
+  "$(jq -r '[.status.conditions[] | select(.type=="Accepted" or .type=="Programmed") | "\(.type)=\(.status)"] | sort | join(",")' <<<"$RAI_GW")" \
+  "Accepted=True,Programmed=True"
+check "its three listeners on one port are programmed" \
+  "$(jq -r '[.status.listeners[] | "\(.name)=" + (.conditions[] | select(.type=="Programmed") | .status)] | sort | join(",")' <<<"$RAI_GW")" \
+  "https-cluster-domain=True,https-inference=True,https-workloads=True"
+RAI_ROUTES="runai/cluster-api-httproute runai-backend/runai-backend knative-serving/knative-serving runai-proj1/wl-host runai-proj1/wl-path runai-proj1/nim"
+RAI_NOT=""
+for r in $RAI_ROUTES; do
+  [[ "$(rai_cond "${r%/*}" "${r#*/}" Accepted | cut -d/ -f1-2)" == True/Accepted &&
+    "$(rai_cond "${r%/*}" "${r#*/}" ResolvedRefs | cut -d/ -f1)" == True ]] || RAI_NOT+="$r "
+done
+check "routes without a sectionName, not accepted or not resolved" "$RAI_NOT" ""
+# The routes are served without their filters, and say so.
+RAI_API=$(rai_cond runai cluster-api-httproute Accepted)
+RAI_NIM=$(rai_cond runai-proj1 nim Accepted)
+[[ "$RAI_API" == True/Accepted/*'has filters (ResponseHeaderModifier)'*'not applied'* &&
+  "$RAI_NIM" == True/Accepted/*'has filters (URLRewrite)'*'not applied'* ]] &&
+  ok "the routes with filters say they are not applied" ||
+  bad "the routes with filters say they are not applied" "$RAI_API; $RAI_NIM"
+# The certificates are the Gateway's, so the Ingresses are with it, each with
+# its listener's Secret; Knative's host is under both wildcard listeners and
+# is the more specific one's.
+check "each route's Ingress is in the Gateway's namespace, with its listener's Secret" \
+  "$(kubectl get ingress -A -o json | jq -r '[.items[] | select(.metadata.annotations["parent-gateway"] == "runai-gw")
+     | "\(.metadata.namespace)/\(.metadata.annotations["parent-http-route"])=\(.metadata.annotations["parent-listener"]):\([.spec.tls[]?.secretName] | join("+"))"] | sort | join(" ")')" \
+  "runai/cluster-api-httproute=https-cluster-domain:runai-cluster-domain-tls-secret runai/knative-serving=https-inference:runai-cluster-inference-tls-secret runai/nim=https-cluster-domain:runai-cluster-domain-tls-secret runai/runai-backend=https-cluster-domain:runai-cluster-domain-tls-secret runai/wl-host=https-workloads:runai-cluster-domain-star-tls-secret runai/wl-path=https-cluster-domain:runai-cluster-domain-tls-secret"
+
+check "the cluster domain: /, /cluster-api, a workload's path, a NIM's path" \
+  "$(rai_svc "$RAI" /),$(rai_svc "$RAI" /cluster-api/v1/x),$(rai_svc "$RAI" /proj1/wl2/tree),$(rai_svc "$RAI" /proj1/nim/v1/models)" \
+  "traefik,cluster-api,wl,nim"
+check "a workload's host" "$(rai_svc "proj1-wl.$RAI" /lab)" "wl"
+check "an inference host reaches Kourier, by the route's wildcard hostname" "$(rai_svc "svc1-ns1.runai-inference.$RAI" /v1/chat)" "kourier"
+check "a host under the cluster domain no route names" "$(rai_code "nobody.$RAI" /)" "503"
+rai_fp() { openssl x509 -noout -fingerprint -sha256 2>/dev/null; }
+rai_offered() { echo | timeout 5 openssl s_client -connect "$VIP:$RAI_PORT" -servername "$1" 2>/dev/null | rai_fp; } # <host>
+rai_secret() { kubectl -n runai get secret "$1" -o jsonpath='{.data.tls\.crt}' | base64 -d | rai_fp; }      # <secret>
+RAI_CERTS=""
+for hs in "$RAI=runai-cluster-domain-tls-secret" "proj1-wl.$RAI=runai-cluster-domain-star-tls-secret" \
+  "svc1-ns1.runai-inference.$RAI=runai-cluster-inference-tls-secret"; do
+  [[ -n "$(rai_offered "${hs%%=*}")" && "$(rai_offered "${hs%%=*}")" == "$(rai_secret "${hs#*=}")" ]] || RAI_CERTS+="${hs%%=*} "
+done
+check "hosts offered another certificate than their listener's" "$RAI_CERTS" ""
+# The cluster API's exec and attach, and a notebook's kernels, are WebSockets.
+rai_upgrade() { # <host> <path> -> the status line and who answered
+  rai "$1" "$2" --http1.1 -i -N --max-time 3 -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
+    -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' 2>/dev/null |
+    tr -d '\r' | awk 'NR==1 {printf "%s", $2} tolower($1)=="x-served-by:" {printf " %s", $2}'
+}
+check "an upgrade request to the cluster API" "$(rai_upgrade "$RAI" /cluster-api/exec)" "101 cluster-api"
+check "an upgrade request to a workload's host" "$(rai_upgrade "proj1-wl.$RAI" /api/kernels/1/channels)" "101 wl"
+check "the backend is told the request came over https, for which host" \
+  "$(rai "proj1-wl.$RAI" / | grep -i -E '^x-forwarded-(proto|host):' | tr -d ' ' | tr 'A-Z' 'a-z' | sort | tr '\n' ' ')" \
+  "x-forwarded-host:proj1-wl.$RAI x-forwarded-proto:https "
+RAI_UP=$(mktemp)
+head -c 16777216 /dev/zero > "$RAI_UP"
+check "a 16 MiB upload with Content-Length reaches the backend whole" \
+  "$(rai "proj1-wl.$RAI" /upload -X POST -H 'Expect:' -H 'Content-Type: application/octet-stream' --data-binary @"$RAI_UP" | sed -n 's/^body-bytes=//p')" "16777216"
+RAI_CHUNKED=$(rai "proj1-wl.$RAI" /upload -o /dev/null -w '%{http_code}' -X POST -H 'Expect:' -H 'Transfer-Encoding: chunked' \
+  -H 'Content-Type: application/octet-stream' --data-binary @"$RAI_UP")
+rm -f "$RAI_UP"
+[[ "$RAI_CHUNKED" == 200 ]] && ok "a 16 MiB chunked upload is answered" ||
+  note "a 16 MiB chunked upload gets $RAI_CHUNKED: gateway v0.9.9.2, which loxilb-ingress is built on, holds a chunked body in 1 MiB"
+if rai "$RAI" / -D - -o /dev/null | grep -qi '^x-frame-options:'; then
+  ok "the response headers the control plane's route sets are there"
+else
+  note "the response headers the control plane's route sets are not there: the gateway sets none"
+fi
+RAI_PATH=$(rai "$RAI" /proj1/nim/v1/models | sed -n 's/^request=[A-Z]* \([^ ]*\).*/\1/p')
+[[ "$RAI_PATH" == /v1/models ]] && ok "the NIM's backend gets its path without the prefix" ||
+  note "the NIM's backend gets $RAI_PATH, not /v1/models: the gateway rewrites no path"
+if rai "proj1-wl.$RAI" / | grep -qi '^x-forwarded-for:'; then
+  ok "the backend is told the client's address"
+else
+  note "the backend gets no X-Forwarded-For: the gateway adds it only where an L7 policy is attached"
+fi
+
+kubectl delete -f "$HERE/fixtures/runai.yaml" --wait=false >/dev/null 2>&1
+rai_gone() { [[ -z "$(kubectl get ingress -A -o json | jq -r '.items[] | select(.metadata.annotations["parent-gateway"] == "runai-gw") | .metadata.name')" ]]; }
+poll 60 rai_gone
+check "the routes and the Gateway gone, their Ingresses" \
+  "$(kubectl get ingress -A -o json | jq -r '[.items[] | select(.metadata.annotations["parent-gateway"] == "runai-gw") | .metadata.name] | join(",")')" ""
+kubectl delete namespace runai runai-backend knative-serving runai-proj1 --wait=false >/dev/null 2>&1
+poll 30 served_by shop.example.com /api/x web-a
+check "direct-gw's routes are served as before" "$(served_by shop.example.com /api/x web-a && tls_served && echo yes)" "yes"
+
 echo
 if [[ $fails -eq 0 ]]; then
   echo "SCENARIO-e2e-direct [OK]"

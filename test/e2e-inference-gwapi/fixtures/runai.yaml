@@ -1,0 +1,131 @@
+# The Gateway Run:ai's documents ask for and the HTTPRoutes Run:ai makes for
+# it (validation-direct.sh, D19), with rai.example.com for the cluster domain.
+#
+# The Gateway is the documents' own but for two things. allowedRoutes: without
+# it a listener takes routes from its own namespace only, and every route here
+# but cluster-api-httproute is in another. And the address and the annotation,
+# which are the testbed's: its one address, shared with the other Gateways on a
+# port of its own, and one L2 segment.
+#
+# Run:ai makes HTTPRoutes only, none with a sectionName: the control plane's,
+# the cluster API's, Knative's (to Kourier, for every inference host), and one
+# for each workload, by host or by path. Their backends are echo backends the
+# script starts under the names Run:ai's have.
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: runai-gw
+  namespace: runai
+  annotations: {loxilb.io/lbmode: onearm}
+spec:
+  gatewayClassName: loxilb-gc
+  addresses:
+    - {type: IPAddress, value: 12.12.12.1}
+  listeners:
+    - name: https-cluster-domain
+      protocol: HTTPS
+      port: 443
+      hostname: rai.example.com
+      tls:
+        mode: Terminate
+        certificateRefs: [{kind: Secret, name: runai-cluster-domain-tls-secret}]
+      allowedRoutes: {namespaces: {from: All}}
+    - name: https-workloads
+      protocol: HTTPS
+      port: 443
+      hostname: "*.rai.example.com"
+      tls:
+        mode: Terminate
+        certificateRefs: [{kind: Secret, name: runai-cluster-domain-star-tls-secret}]
+      allowedRoutes: {namespaces: {from: All}}
+    - name: https-inference
+      protocol: HTTPS
+      port: 443
+      hostname: "*.runai-inference.rai.example.com"
+      tls:
+        mode: Terminate
+        certificateRefs: [{kind: Secret, name: runai-cluster-inference-tls-secret}]
+      allowedRoutes: {namespaces: {from: All}}
+---
+# The control plane's, from its Helm chart: everything of the cluster domain
+# to Traefik, with three security headers on the responses.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: {name: runai-backend, namespace: runai-backend}
+spec:
+  parentRefs: [{name: runai-gw, namespace: runai}]
+  hostnames: [rai.example.com]
+  rules:
+    - matches: [{path: {type: PathPrefix, value: /}}]
+      filters:
+        - type: ResponseHeaderModifier
+          responseHeaderModifier:
+            set:
+              - {name: X-Frame-Options, value: SAMEORIGIN}
+              - {name: X-Content-Type-Options, value: nosniff}
+              - {name: Strict-Transport-Security, value: "max-age=31536000; includeSubDomains"}
+      backendRefs: [{name: traefik, port: 8080}]
+---
+# The cluster operator's, which waits for its Accepted condition.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: {name: cluster-api-httproute, namespace: runai}
+spec:
+  parentRefs: [{name: runai-gw, namespace: runai}]
+  hostnames: [rai.example.com]
+  rules:
+    - matches: [{path: {type: PathPrefix, value: /cluster-api}}]
+      filters:
+        - type: ResponseHeaderModifier
+          responseHeaderModifier:
+            set:
+              - {name: X-Frame-Options, value: SAMEORIGIN}
+              - {name: X-Content-Type-Options, value: nosniff}
+              - {name: Strict-Transport-Security, value: "max-age=31536000; includeSubDomains"}
+      backendRefs: [{name: cluster-api, port: 4190}]
+---
+# The installer's: every inference host to Kourier, by a rule without matches.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: {name: knative-serving, namespace: knative-serving}
+spec:
+  parentRefs: [{name: runai-gw, namespace: runai}]
+  hostnames: ["*.runai-inference.rai.example.com"]
+  rules:
+    - backendRefs: [{name: kourier, port: 80}]
+---
+# A workload by host.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: {name: wl-host, namespace: runai-proj1}
+spec:
+  parentRefs: [{name: runai-gw, namespace: runai}]
+  hostnames: [proj1-wl.rai.example.com]
+  rules:
+    - matches: [{path: {type: PathPrefix, value: /}}]
+      backendRefs: [{name: wl, port: 8888}]
+---
+# A workload by path, on the cluster domain.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: {name: wl-path, namespace: runai-proj1}
+spec:
+  parentRefs: [{name: runai-gw, namespace: runai}]
+  hostnames: [rai.example.com]
+  rules:
+    - matches: [{path: {type: PathPrefix, value: /proj1/wl2}}]
+      backendRefs: [{name: wl, port: 8888}]
+---
+# A NIM by path, whose prefix Run:ai asks to be taken off.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: {name: nim, namespace: runai-proj1}
+spec:
+  parentRefs: [{name: runai-gw, namespace: runai}]
+  hostnames: [rai.example.com]
+  rules:
+    - matches: [{path: {type: PathPrefix, value: /proj1/nim}}]
+      filters:
+        - type: URLRewrite
+          urlRewrite: {path: {type: ReplacePrefixMatch, replacePrefixMatch: /}}
+      backendRefs: [{name: nim, port: 9000}]
