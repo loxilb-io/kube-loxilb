@@ -69,6 +69,9 @@ type fakeLoxiLB struct {
 	// dropFields are left out when a rule is stored, as a gateway build that
 	// does not know them would.
 	dropFields []string
+	// lowerHosts - store a rule's host in lower case, as the gateway does
+	// from v0.9.9.2.
+	lowerHosts bool
 	// readBacks counts the GET-by-id requests.
 	readBacks int
 	// onePolicyPerListener refuses a rule declaring another api_key_auth or
@@ -99,6 +102,9 @@ func (f *fakeLoxiLB) storeRule(body []byte) {
 	}
 	for _, field := range f.dropFields {
 		delete(model.Service, field)
+	}
+	if host, ok := model.Service["host"].(string); ok && f.lowerHosts {
+		model.Service["host"] = strings.ToLower(host)
 	}
 	if f.rules == nil {
 		f.rules = make(map[string]map[string]any)

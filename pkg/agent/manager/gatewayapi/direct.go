@@ -215,8 +215,10 @@ type directCandidate struct {
 	match     int
 }
 
-// normalizePath - a path as the gateway compares it: no trailing slash, as
-// its lookup shortens a request path at slashes and would never meet one.
+// normalizePath - a path as Gateway API matches it, without a trailing slash.
+// The gateway's lookup shortens a request path at slashes, so a rule with one
+// would take a request for that very path alone: a PathPrefix /api/ would not
+// have /api or /api/x.
 func normalizePath(p string) string {
 	if p == "" {
 		return "/"
