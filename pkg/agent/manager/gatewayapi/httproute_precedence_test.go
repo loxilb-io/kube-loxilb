@@ -86,16 +86,18 @@ func TestTheOlderRouteHasAPairItSharesWithAYoungerOne(t *testing.T) {
 	}
 }
 
-// The spec weighs an Exact match before the age of its route, and routes of
-// one age by namespace and name.
-func TestPairPrecedenceFollowsTheSpec(t *testing.T) {
+// The older route has a pair, whichever match each asks for it with, and
+// routes of one age go by namespace and name.
+func TestPairPrecedenceIsByAge(t *testing.T) {
 	cases := []struct {
 		name   string
 		routes []*v1.HTTPRoute
 		winner string
 	}{
-		{"an exact match before an older prefix",
-			[]*v1.HTTPRoute{sharingRoute("old", 0, "web-a", "/api"), sharingRoute("young", 1, "web-b", "/api=")}, "young"},
+		{"an older prefix before an exact match",
+			[]*v1.HTTPRoute{sharingRoute("old", 0, "web-a", "/api"), sharingRoute("young", 1, "web-b", "/api=")}, "old"},
+		{"an older exact match before a prefix",
+			[]*v1.HTTPRoute{sharingRoute("old", 0, "web-a", "/api="), sharingRoute("young", 1, "web-b", "/api")}, "old"},
 		{"the older of two prefixes",
 			[]*v1.HTTPRoute{sharingRoute("b", 0, "web-a", "/api"), sharingRoute("a", 1, "web-b", "/api")}, "b"},
 		{"by name at one age",

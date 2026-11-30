@@ -30,12 +30,13 @@ import (
 // loxilb-ingress makes a gateway rule of each Ingress path, and the gateway
 // keeps one rule for a host and path: a second one replaces the first, and
 // an Exact and a PathPrefix match of one path share its endpoint pool. So an
-// Ingress that asks for a host and path twice is served by one of them,
-// picked by the order loxilb-ingress sends them in, and loxilb-ingress, which
-// counts the rules it asked for, finds one missing and makes them all again
-// each time it looks. A route's Ingress has one path for each path of the
-// route, then, as its direct rules do (directRules), and carries one backend
-// for each.
+// Ingress that asks for a host and path twice is served by one of them, the
+// one loxilb-ingress picks. Before its build of 2026-11-30 that was the one
+// it sent last, and counting fewer rules than it had asked for, it made them
+// all again each time it looked. A route's Ingress has one path for each
+// path of the route, then, picked here so that the route's status can say
+// which, as its direct rules do (directRules), and carries one backend for
+// each.
 
 // ingressPath - an Ingress path for one match of a route rule, and where in
 // the route it comes from.
@@ -48,16 +49,18 @@ type ingressPath struct {
 	rule, match int
 }
 
-// precedes - whether p has its path before o: an Exact match, as Gateway API
-// orders matches; then one without conditions, which serves every request
-// for the path, where one with them would take the requests its conditions
-// leave to another rule; then the rule's and the match's order.
+// precedes - whether p has its path before o: a match without conditions,
+// which is served as it is written, where one with them would take the
+// requests its conditions leave to another rule; then a PathPrefix match,
+// whose rule serves an Exact match's path as well and leaves no request of
+// the route without a backend, as the direct rules have it (pairPrecedes);
+// then the rule's and the match's order.
 func (p ingressPath) precedes(o ingressPath) bool {
-	if p.exact != o.exact {
-		return p.exact
-	}
 	if p.conditioned != o.conditioned {
 		return !p.conditioned
+	}
+	if p.exact != o.exact {
+		return !p.exact
 	}
 	if p.rule != o.rule {
 		return p.rule < o.rule
@@ -65,9 +68,10 @@ func (p ingressPath) precedes(o ingressPath) bool {
 	return p.match < o.match
 }
 
-// servesAs - whether o would be served as p is.
+// servesAs - whether p's path serves what o asks for: to the same backend,
+// and every path o matches - a PathPrefix serves an Exact match's path too.
 func (p ingressPath) servesAs(o ingressPath) bool {
-	return p.exact == o.exact && *p.Backend.Service == *o.Backend.Service
+	return *p.Backend.Service == *o.Backend.Service && (p.exact == o.exact || !p.exact)
 }
 
 func (p ingressPath) describe() string {

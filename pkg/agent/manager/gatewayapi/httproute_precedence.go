@@ -19,7 +19,6 @@ package gatewayapi
 import (
 	"fmt"
 
-	netv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
@@ -36,8 +35,9 @@ import (
 // host and path, Exact and Prefix alike. Two Ingresses asking for a pair take
 // it from each other each time loxilb-ingress handles one of them, and the
 // pair is left without a rule for up to 30 seconds when the one that has it
-// goes. So the routes asking for a pair are weighed here, as the spec weighs
-// them, and only the first one's Ingress asks for it.
+// goes. So the routes asking for a pair are weighed here, by their age as the
+// direct rules weigh them (pairPrecedes), and only the first one's Ingress
+// asks for it.
 type ingressPair struct {
 	https bool
 	host  string
@@ -48,17 +48,13 @@ type ingressPair struct {
 type pairClaim struct {
 	route   types.NamespacedName
 	gateway types.NamespacedName
-	exact   bool
 	created metav1.Time
 }
 
-// precedes - whether c goes before o for a pair, as the spec weighs matches
-// across routes: an Exact match, then the oldest route, then namespace and
-// name.
+// precedes - whether c goes before o for a pair: the oldest route, then
+// namespace and name, whether its Ingress asks for the path as Exact or as
+// Prefix (pairPrecedes).
 func (c pairClaim) precedes(o pairClaim) bool {
-	if c.exact != o.exact {
-		return c.exact
-	}
 	if !c.created.Equal(&o.created) {
 		return c.created.Before(&o.created)
 	}
@@ -137,11 +133,8 @@ func (h *HTTPRouteManager) ingressClaims(httpRoute *v1.HTTPRoute, assume *gatewa
 				}
 				for _, p := range rule.HTTP.Paths {
 					claims = append(claims, claimedPair{
-						pair: ingressPair{https: https, host: rule.Host, path: normalizePath(p.Path)},
-						claim: pairClaim{
-							route: name, gateway: gateway, created: httpRoute.CreationTimestamp,
-							exact: p.PathType != nil && *p.PathType == netv1.PathTypeExact,
-						},
+						pair:  ingressPair{https: https, host: rule.Host, path: normalizePath(p.Path)},
+						claim: pairClaim{route: name, gateway: gateway, created: httpRoute.CreationTimestamp},
 					})
 				}
 			}

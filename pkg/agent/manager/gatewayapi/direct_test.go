@@ -229,13 +229,9 @@ func TestDirectRules(t *testing.T) {
 
 	t.Run("routes that want the same host and path", func(t *testing.T) {
 		exact := v1.PathMatchExact
+		asExact := func(r *v1.HTTPRoute) { r.Spec.Rules[0].Matches[0].Path.Type = &exact }
 		older := directRoute("older", 20, hostnames("shop.example.com"), "/api")
 		younger := directRoute("younger", 1, hostnames("shop.example.com"), "/api")
-		// Exact and Prefix on one host and path share the gateway's pool:
-		// the Exact one has it, however young.
-		exactOne := directRoute("exact", 0, hostnames("shop.example.com"), "/api", func(r *v1.HTTPRoute) {
-			r.Spec.Rules[0].Matches[0].Path.Type = &exact
-		})
 
 		rules, refusals := directRules(directGateway(), 80, inputs(younger, older))
 		if got := ruleList(rules); len(got) != 1 || !strings.HasSuffix(got[0], "(older)") {
@@ -245,9 +241,62 @@ func TestDirectRules(t *testing.T) {
 			t.Errorf("younger's refusal = %v", why)
 		}
 
-		rules, _ = directRules(directGateway(), 80, inputs(older, exactOne))
-		if got := ruleList(rules); len(got) != 1 || !strings.HasSuffix(got[0], "(exact)") {
-			t.Errorf("rules = %v, want the Exact match", got)
+		// Exact and Prefix on one host and path share the gateway's rule.
+		// The older route keeps it whichever of the two it has: a younger
+		// Exact match would take the PathPrefix's longer paths with it.
+		for name, routes := range map[string][]*v1.HTTPRoute{
+			"an older PathPrefix and a younger Exact": {older, directRoute("younger", 1, hostnames("shop.example.com"), "/api", asExact)},
+			"an older Exact and a younger PathPrefix": {directRoute("older", 20, hostnames("shop.example.com"), "/api", asExact), younger},
+		} {
+			rules, refusals := directRules(directGateway(), 80, inputs(routes[1], routes[0]))
+			if got := ruleList(rules); len(got) != 1 || !strings.HasSuffix(got[0], "(older)") {
+				t.Errorf("%s: rules = %v, want the older route's", name, got)
+			}
+			if why := refusals[types.NamespacedName{Namespace: "apps", Name: "younger"}]; len(why) != 1 || !strings.Contains(why[0], "are served for route apps/older") {
+				t.Errorf("%s: younger's refusal = %v", name, why)
+			}
+			if why := refusals[types.NamespacedName{Namespace: "apps", Name: "older"}]; len(why) != 0 {
+				t.Errorf("%s: older's refusal = %v, want none", name, why)
+			}
+		}
+	})
+
+	t.Run("one route with an Exact and a PathPrefix match of one path", func(t *testing.T) {
+		exact, prefix := v1.PathMatchExact, v1.PathMatchPathPrefix
+		port := v1.PortNumber(80)
+		path := "/api"
+		rule := func(matchType *v1.PathMatchType, backend string) v1.HTTPRouteRule {
+			return v1.HTTPRouteRule{
+				Matches: []v1.HTTPRouteMatch{{Path: &v1.HTTPPathMatch{Type: matchType, Value: &path}}},
+				BackendRefs: []v1.HTTPBackendRef{{BackendRef: v1.BackendRef{BackendObjectReference: v1.BackendObjectReference{
+					Name: v1.ObjectName(backend), Port: &port}}}},
+			}
+		}
+		shop := types.NamespacedName{Namespace: "apps", Name: "shop"}
+		// The PathPrefix serves the Exact match's path as well, so it is the
+		// one kept, wherever in the route it is.
+		for name, rules := range map[string][]v1.HTTPRouteRule{
+			"the Exact match first":      {rule(&exact, "web-exact"), rule(&prefix, "web")},
+			"the PathPrefix match first": {rule(&prefix, "web"), rule(&exact, "web-exact")},
+		} {
+			route := directRoute("shop", 10, hostnames("shop.example.com"), "/", func(r *v1.HTTPRoute) { r.Spec.Rules = rules })
+			got, refusals := directRules(directGateway(), 80, inputs(route))
+			if want := []string{"shop.example.com|/api prefix -> apps/web:80 http1 (shop)"}; fmt.Sprint(ruleList(got)) != fmt.Sprint(want) {
+				t.Errorf("%s: rules = %v, want %v", name, ruleList(got), want)
+			}
+			why := refusals[shop]
+			if len(why) != 1 || !strings.Contains(why[0], "are served as a PathPrefix match of rule") || !strings.Contains(why[0], "not as an Exact match of rule") {
+				t.Errorf("%s: refusal = %v, want the Exact match named as left out", name, why)
+			}
+		}
+
+		// To one backend, the PathPrefix serves all the Exact match asks for.
+		route := directRoute("shop", 10, hostnames("shop.example.com"), "/", func(r *v1.HTTPRoute) {
+			r.Spec.Rules = []v1.HTTPRouteRule{rule(&exact, "web"), rule(&prefix, "web")}
+		})
+		got, refusals := directRules(directGateway(), 80, inputs(route))
+		if len(got) != 1 || got[0].exact || len(refusals[shop]) != 0 {
+			t.Errorf("to one backend: rules = %v, refusal = %v, want the PathPrefix and nothing said", ruleList(got), refusals[shop])
 		}
 	})
 
