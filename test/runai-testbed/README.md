@@ -139,21 +139,21 @@ Three things in the configuration follow from how the installer and loxilb work:
   would change in the middle of the install.
 - `caChainPath` is in each `tls` block. A component with a `tls` block of its own is not given the
   top-level one's.
-- The cluster chart's hooks are given a CPU limit of 500m instead of the chart's 100m
-  (`helmHooksHandler.resources.limits.cpu`). loxilb up to v0.9.9.2 gives a TLS handshake ten tries
-  of 100 ms and then drops the connection. The pre-install hook's client is Go in FIPS mode: it
-  sends a key share loxilb's TLS does not know, is asked for another, and under 100m of CPU
-  finishes the handshake too late. Its one request to the control plane then fails and the chart's
-  install with it, every time.
+- The cluster chart's hooks keep the chart's CPU limit of 100m, which needs a loxilb-ingress image
+  of 2026-12-08 or later. Earlier images are built on loxilb-inference-gateway v0.9.9.2 or before,
+  which gives a TLS handshake ten tries of 100 ms and then drops the connection. The pre-install
+  hook's client is Go in FIPS mode: it sends a key share loxilb's TLS does not know, is asked for
+  another, and under 100m of CPU finishes the handshake too late. Its one request to the control
+  plane then fails and the chart's install with it, every time. From 2026-12-08 the image is built
+  on a gateway that gives a handshake 10 s.
 
-  loxilb-inference-gateway's main gives a handshake 10 s and no longer runs it where connections
-  are accepted. No release has that yet, and the published loxilb-ingress image is built on
-  v0.9.9.2, so the default here stays at 500m. With a loxilb-ingress image built on the gateway's
-  main, the chart's limit passes:
+  `config.sh` takes the host's copy of the image when it has one: `docker pull` it again first when
+  that copy is older. `install-runai.sh install` reads the gateway's version from a loxilb-ingress
+  pod and stops before the install when it is too old. On such an image the hooks pass with more
+  CPU (`helmHooksHandler.resources.limits.cpu`):
 
   ```bash
-  LOXILB_INGRESS_IMAGE=<that image> ./config.sh
-  RUNAI_HOOK_CPU=chart ./install-runai.sh install
+  RUNAI_HOOK_CPU=500m ./install-runai.sh install
   ```
 
 The installer waits, from the host, for the control plane to answer at `https://runai.loxilb.test`.

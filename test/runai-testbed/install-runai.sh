@@ -47,19 +47,28 @@ host_resolves "$DOMAIN" || die "the host does not resolve $DOMAIN to $VIP: ./dns
 [[ -z "$(kubectl get namespace -o name 2>/dev/null | grep rai-smoke)" ]] ||
   die "the smoke check's routes are up and would take the control plane's host: ./smoke.sh clean"
 
-# The chart's hooks run with a CPU limit of 100m. Their client is Go in FIPS
-# mode, which offers a key share loxilb's TLS does not take, is asked for
-# another, and under that limit takes over half a second to finish the
-# handshake. loxilb up to v0.9.9.2 gives a handshake ten tries of 100 ms
-# (proxy_ssl_accept in loxilb-ebpf's sockproxy_http.c) and then drops the
-# connection, so the pre-install hook's one request to the control plane fails
-# and the cluster chart with it. The hooks are given more CPU for that.
+# The chart's hooks run with a CPU limit of 100m, which is left as it is.
+# Their client is Go in FIPS mode, which offers a key share loxilb's TLS does
+# not take, is asked for another, and under that limit takes over half a
+# second to finish the handshake. loxilb up to v0.9.9.2 gives a handshake ten
+# tries of 100 ms (proxy_ssl_accept in loxilb-ebpf's sockproxy_http.c) and
+# then drops the connection, so the pre-install hook's one request to the
+# control plane fails and the cluster chart with it. From its build
+# v0.9.9.2-25 (its #628 and #629) the gateway gives a handshake 10 s, and
+# loxilb-ingress images are built on such a gateway since 2026-12-08.
 #
-# loxilb-inference-gateway's main gives a handshake 10 s (its #628 and #629).
-# With a loxilb-ingress image built on it the chart's limit passes, and
-# RUNAI_HOOK_CPU=chart leaves that limit. The default stays at 500m until the
-# published loxilb-ingress image is built on a release that has the fix.
-RUNAI_HOOK_CPU="${RUNAI_HOOK_CPU:-500m}"
+# An install onto an older gateway is stopped here rather than left to fail
+# at the hook. RUNAI_HOOK_CPU=500m gives the hooks the CPU to pass on one.
+RUNAI_HOOK_CPU="${RUNAI_HOOK_CPU:-chart}"
+if [[ "$MODE" == install && "$RUNAI_HOOK_CPU" == chart ]]; then
+  GW_VERSION="$(kubectl -n kube-system exec ds/loxilb-ingress -- curl -s --max-time 5 http://127.0.0.1:11111/netlox/v1/version 2>/dev/null |
+    jq -r '.version // empty' 2>/dev/null)"
+  # sort -V puts a release before the builds that follow it: v0.9.9.2,
+  # v0.9.9.2-25-g0c14d7fb, v0.9.9.3.
+  [[ -n "$GW_VERSION" ]] || die "cannot read the gateway's version from a loxilb-ingress pod"
+  [[ "$(printf '%s\n' v0.9.9.2-25 "$GW_VERSION" | sort -V | head -n 1)" == v0.9.9.2-25 ]] ||
+    die "loxilb-ingress is built on gateway $GW_VERSION, which drops the hooks' TLS handshake: take an image of 2026-12-08 or later (docker pull $LOXILB_INGRESS_IMAGE, then ./rmconfig.sh and ./config.sh), or RUNAI_HOOK_CPU=500m"
+fi
 HOOK_CPU_VALUE=""
 [[ "$RUNAI_HOOK_CPU" == chart ]] || HOOK_CPU_VALUE="    helmHooksHandler.resources.limits.cpu: $RUNAI_HOOK_CPU"
 
