@@ -319,10 +319,12 @@ documented above can be set on a Gateway, HTTPRoute, TCPRoute or UDPRoute.
 An HTTPRoute is served through loxilb-ingress, which terminates HTTPS. With `--gatewayAPIDirectRoutes`,
 an HTTP listener whose peers are all loxilb-inference-gateway is served instead by host and path rules on
 the gateways themselves; these rules take none of the route's or the Gateway's annotations. Both run on
-loxilb-inference-gateway: loxilb-ingress on the release its image is built on, which is v0.9.9.2 since
-its build of 2026-11-26 and v0.9.9.1 before, and the direct rules on the release the peers run. These
-are its limits up to v0.9.9.2 (2026-11-26). v0.9.9.2 fixes three of them, for the direct rules on it and
-for a loxilb-ingress built on it alike.
+loxilb-inference-gateway: loxilb-ingress on the one its image is built on, and the direct rules on the
+one the peers run. The loxilb-ingress image is built on v0.9.9.1 before its build of 2026-11-26, on
+v0.9.9.2 from then, and from its build of 2026-12-08 on v0.9.9.2-28-g9d369d9d, a build of the gateway's
+main after v0.9.9.2. These are the gateway's limits up to v0.9.9.2 (2026-11-26). v0.9.9.2 fixes three of
+them and that later build two more, for the direct rules on it and for a loxilb-ingress built on it
+alike.
 
 - **Upgrade requests (WebSocket), before v0.9.9.2.** A request that asks to upgrade its connection is not
   routed by its host and path: it reaches the backend of one rule of its port, whichever route that rule is
@@ -334,9 +336,14 @@ for a loxilb-ingress built on it alike.
   route's status says it is left out. Through a loxilb-ingress built on an earlier release, such a rule
   is installed but matches no request. On v0.9.9.2 a host with one or more labels in front of the suffix
   is routed, and through loxilb-ingress one with a single label is offered the listener's certificate.
-- **Chunked uploads.** On HTTP/1.1, a request body without `Content-Length` that is not JSON is held in a
-  1 MiB buffer, and the connection is reset once it reaches about 972 KB. Bodies with `Content-Length`
-  stream.
+- **Chunked uploads, up to v0.9.9.2.** On HTTP/1.1, a request body without `Content-Length` that is not
+  JSON is held in a 1 MiB buffer, and the connection is reset once it reaches about 972 KB. Bodies with
+  `Content-Length` stream. v0.9.9.2-28-g9d369d9d passes a chunked body on as it arrives.
+- **Slow TLS handshakes, up to v0.9.9.2.** A TLS handshake is given ten tries, 100 ms apart at most, and
+  the connection is dropped when it has not finished by then: a client that takes more than about half
+  a second for its part, as one with little CPU can, is not served. Handshakes also run one at a time,
+  where connections are accepted, so a connection that sends nothing holds the new ones behind it for
+  up to a second. v0.9.9.2-28-g9d369d9d gives a handshake 10 s and does not make it wait for another's.
 - **Idle connections.** A connection with no bytes either way, a quiet WebSocket included, is closed
   after an inactive timeout, which the gateway takes from the oldest rule of the connection's port, not
   from the rule its requests reach. kube-loxilb gives every direct rule 30 minutes. loxilb-ingress gives
