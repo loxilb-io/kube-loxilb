@@ -1288,7 +1288,7 @@ RAI_CHUNKED=$(rai "proj1-wl.$RAI" /upload -o /dev/null -w '%{http_code}' -X POST
   -H 'Content-Type: application/octet-stream' --data-binary @"$RAI_UP")
 rm -f "$RAI_UP"
 [[ "$RAI_CHUNKED" == 200 ]] && ok "a 16 MiB chunked upload is answered" ||
-  note "a 16 MiB chunked upload gets $RAI_CHUNKED: gateway v0.9.9.2, which loxilb-ingress is built on, holds a chunked body in 1 MiB"
+  note "a 16 MiB chunked upload gets $RAI_CHUNKED: a gateway up to v0.9.9.2, which loxilb-ingress is built on before 2026-12-08, holds a chunked body in 1 MiB"
 if rai "$RAI" / -D - -o /dev/null | grep -qi '^x-frame-options:'; then
   ok "the response headers the control plane's route sets are there"
 else
