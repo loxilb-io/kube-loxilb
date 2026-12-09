@@ -314,6 +314,23 @@ that channel if you use them.
 Annotations on a route are copied onto the object it generates, so every `loxilb.io/*` annotation
 documented above can be set on a Gateway, HTTPRoute, TCPRoute or UDPRoute.
 
+A Gateway's `loxilb.io/*` annotations stay those of the Service made for its HTTP and HTTPS listeners.
+One that is added to the Gateway later, changed or removed there is added, changed or removed on the
+Service, and the rule on loxilb follows. Such an annotation put on the Service itself is taken off
+again; the Service's other annotations are left as they are.
+
+`loxilb.io/external-traffic-policy: Local` on a Gateway sets that Service's `externalTrafficPolicy`,
+which a Gateway has no field for. Without it, or with `Cluster`, the Service has `Cluster`. With
+`Local`, loxilb sends a connection only to the nodes that run a loxilb-ingress pod, and the pod sees
+the address the connection came from: the client's, or loxilb's own with `loxilb.io/lbmode` `onearm` or
+`fullnat`. A value that is neither policy leaves `Cluster` and is reported in an event on the Gateway.
+A policy set on the Service itself is set back.
+
+The Service says that it is its Gateway's. It is labelled `gateway.networking.k8s.io/gateway-name`
+with the Gateway's name and `app.kubernetes.io/managed-by: kube-loxilb`, and each time kube-loxilb
+sets its `loxilb.io/*` annotations, its policy or those labels from the Gateway, a `SetFromGateway`
+event on the Service says what was changed: `kubectl describe service` shows both.
+
 ### Known data-plane limits
 
 An HTTPRoute is served through loxilb-ingress, which terminates HTTPS. With `--gatewayAPIDirectRoutes`,
