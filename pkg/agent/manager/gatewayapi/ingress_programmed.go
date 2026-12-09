@@ -29,10 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/informers"
-	"k8s.io/client-go/kubernetes/scheme"
-	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/tools/cache"
-	"k8s.io/client-go/tools/record"
 	"k8s.io/klog/v2"
 
 	v1 "sigs.k8s.io/gateway-api/apis/v1"
@@ -96,10 +93,6 @@ func (gm *GatewayManager) BringPortsBack(kubeInformerFactory informers.SharedInf
 	gm.ingressListerSynced = ingressInformer.Informer().HasSynced
 	gm.ingressesOn = ingressesOn
 	gm.installedPorts = installed
-
-	broadcaster := record.NewBroadcaster()
-	broadcaster.StartRecordingToSink(&typedcorev1.EventSinkImpl{Interface: gm.kubeClient.CoreV1().Events("")})
-	gm.eventRecorder = broadcaster.NewRecorder(scheme.Scheme, corev1.EventSource{Component: "kube-loxilb"})
 
 	// A loxilb-ingress pod reports on the Ingress.
 	ingressInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{

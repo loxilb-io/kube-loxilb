@@ -35,6 +35,8 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/informers"
 	clientset "k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/kubernetes/scheme"
+	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
 	corelister "k8s.io/client-go/listers/core/v1"
 	discoverylister "k8s.io/client-go/listers/discovery/v1"
 	netlister "k8s.io/client-go/listers/networking/v1"
@@ -106,10 +108,11 @@ type GatewayManager struct {
 	// wildcardHosts - set by ServeWildcardHosts; nil leaves a wildcard
 	// hostname out of the direct rules.
 	wildcardHosts WildcardHosts
-	// ingressLister, ingressesOn, installedPorts, eventRecorder - set by
-	// BringPortsBack: a port on its way back to the ingress service keeps
-	// its direct rules until the Ingress path serves it
-	// (ingress_programmed.go). returning - those ports, by Gateway key.
+	// ingressLister, ingressesOn, installedPorts - set by BringPortsBack: a
+	// port on its way back to the ingress service keeps its direct rules
+	// until the Ingress path serves it (ingress_programmed.go). returning -
+	// those ports, by Gateway key. eventRecorder - the warnings on a
+	// Gateway (recordGatewayWarning).
 	ingressLister       netlister.IngressLister
 	ingressListerSynced cache.InformerSynced
 	ingressesOn         IngressesOn
@@ -174,6 +177,12 @@ func NewGatewayManager(
 		gone:  map[string]map[types.UID]*v1.Gateway{},
 	}
 
+	// Events are how a Gateway's owner hears of what is wrong with it; a log
+	// line on the agent does not reach them.
+	broadcaster := record.NewBroadcaster()
+	broadcaster.StartRecordingToSink(&typedcorev1.EventSinkImpl{Interface: kubeClient.CoreV1().Events("")})
+	manager.eventRecorder = broadcaster.NewRecorder(scheme.Scheme, corev1.EventSource{Component: "kube-loxilb"})
+
 	// Every ingress service names the loxilb-ingress pods, wherever they run.
 	podInformer.Informer().AddEventHandler(cache.FilteringResourceEventHandler{
 		FilterFunc: isLoxilbIngressPod,
@@ -185,7 +194,8 @@ func NewGatewayManager(
 	})
 
 	// A direct route's Service reports when its rule is on the peers, which
-	// lets the ingress service leave the port.
+	// lets the ingress service leave the port. The ingress service is kept
+	// as its Gateway asks: what is changed on it is put back.
 	serviceInformer.Informer().AddEventHandler(
 		cache.ResourceEventHandlerFuncs{
 			AddFunc:    func(cur interface{}) { manager.enqueueServiceGateway(cur) },
@@ -396,17 +406,20 @@ func (gm *GatewayManager) EnqueueAll() {
 }
 
 // enqueueServiceGateway - queue the Gateway that controls a generated
-// Service.
+// Service: a direct route's, or its ingress service.
 func (gm *GatewayManager) enqueueServiceGateway(obj interface{}) {
 	if deletedState, ok := obj.(cache.DeletedFinalStateUnknown); ok {
 		obj = deletedState.Obj
 	}
 	svc, ok := obj.(*corev1.Service)
-	if !ok || svc.Labels[gatewayRouteLabel] == "" {
+	if !ok {
 		return
 	}
 	owner := metav1.GetControllerOf(svc)
 	if owner == nil || owner.Kind != "Gateway" {
+		return
+	}
+	if svc.Labels[gatewayRouteLabel] == "" && svc.Name != owner.Name+"-ingress-service" {
 		return
 	}
 	if gw, err := gm.gatewayLister.Gateways(svc.Namespace).Get(owner.Name); err == nil {
@@ -693,6 +706,7 @@ func (gm *GatewayManager) createGateway(gw *v1.Gateway) error {
 
 	// The ingress service next: whether it could be made is part of the
 	// status.
+	gm.warnInvalidTrafficPolicy(updatedGw)
 	svc, serviceErr := gm.createIngressLbServiceFrom(ctx, updatedGw, offIngress, ingress, ingressErr)
 	if serviceErr != nil {
 		klog.Errorf("gateway %s/%s failed to create service. err: %v", updatedGw.Namespace, updatedGw.Name, serviceErr)
@@ -874,8 +888,14 @@ func (gm *GatewayManager) createIngressLbServiceFrom(ctx context.Context, gatewa
 		return nil, nil
 	}
 
+	// The policy and the annotations are the Gateway's (ingress_service.go).
+	trafficPolicy, _ := ingressServiceTrafficPolicy(gateway)
+
 	if getErr == nil {
-		if servicePortsEqual(existing.Spec.Ports, servicePorts) && controlledBy(existing, gateway) && len(existing.Spec.Selector) == 0 {
+		portsInLine := servicePortsEqual(existing.Spec.Ports, servicePorts)
+		if portsInLine && controlledBy(existing, gateway) && len(existing.Spec.Selector) == 0 &&
+			trafficPolicyOf(existing) == trafficPolicy &&
+			maps.Equal(existing.Annotations, gm.ingressServiceAnnotations(gateway, existing.Annotations)) {
 			return existing, nil
 		}
 
@@ -891,6 +911,11 @@ func (gm *GatewayManager) createIngressLbServiceFrom(ctx context.Context, gatewa
 			updated.OwnerReferences = gatewayControllerRef(gateway)
 			// Its endpoints are written by this manager (ingress_endpoints.go).
 			updated.Spec.Selector = nil
+			updated.Annotations = gm.ingressServiceAnnotations(gateway, existing.Annotations)
+			// Written only when it differs: an unset policy is Cluster.
+			if trafficPolicyOf(updated) != trafficPolicy {
+				updated.Spec.ExternalTrafficPolicy = trafficPolicy
+			}
 			var err error
 			svc, err = gm.kubeClient.CoreV1().Services(updated.Namespace).Update(ctx, updated, metav1.UpdateOptions{})
 			if errors.IsConflict(err) {
@@ -903,18 +928,15 @@ func (gm *GatewayManager) createIngressLbServiceFrom(ctx context.Context, gatewa
 		if err != nil {
 			return nil, err
 		}
-		klog.Infof("service %s/%s ports updated to match the gateway's listeners", svc.Namespace, svc.Name)
+		if portsInLine {
+			klog.Infof("service %s/%s updated to match the gateway's annotations and traffic policy (%s)", svc.Namespace, svc.Name, trafficPolicyOf(svc))
+		} else {
+			klog.Infof("service %s/%s ports updated to match the gateway's listeners", svc.Namespace, svc.Name)
+		}
 		return svc, nil
 	}
 
-	newService.SetAnnotations(gateway.Annotations)
-	if newService.Annotations == nil {
-		newService.Annotations = map[string]string{}
-	}
-
-	newService.Annotations["gateway-api-controller"] = gm.networkConfig.LoxilbGatewayClass
-	newService.Annotations["parent-gateway"] = gateway.Name
-	newService.Annotations["ipam-address"] = gateway.Spec.Addresses[0].Value
+	newService.SetAnnotations(gm.ingressServiceAnnotations(gateway, nil))
 
 	newService.SetLabels(map[string]string{
 		"implementation": implementation,
@@ -926,6 +948,10 @@ func (gm *GatewayManager) createIngressLbServiceFrom(ctx context.Context, gatewa
 	newService.Spec.LoadBalancerClass = &loadBalancerClass
 	newService.Spec.LoadBalancerIP = gateway.Spec.Addresses[0].Value
 	newService.Spec.Ports = servicePorts
+	// Cluster is left for the API server to set, as it was.
+	if trafficPolicy != corev1.ServiceExternalTrafficPolicyTypeCluster {
+		newService.Spec.ExternalTrafficPolicy = trafficPolicy
+	}
 	// No selector: loxilb-ingress runs in a namespace of its own, and this
 	// manager writes the Service's endpoints (ingress_endpoints.go).
 
