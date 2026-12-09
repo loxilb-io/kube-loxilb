@@ -393,6 +393,7 @@ func NewLoadBalancerManager(
 	)
 
 	manager.watchGatewayRouteBackends(serviceInformer.Informer(), endpointSliceInformer.Informer())
+	manager.watchLocalEndpointSlices(endpointSliceInformer.Informer())
 
 	return manager
 }
@@ -2018,6 +2019,11 @@ func (m *Manager) getEndpoints(svc *corev1.Service, usePodNet, useExternalEndpoi
 
 	if svc.Spec.ExternalTrafficPolicy == corev1.ServiceExternalTrafficPolicyTypeLocal {
 		//klog.Infof("getEndpoints: Traffic Policy Local %d", len(matchNodeList))
+		// Without a selector the Service has no pods of its own to list
+		// (local_endpoints.go).
+		if localEndpointsFromSlices(svc) {
+			return m.sliceLocalEndpoints(svc, addrType, matchNodeList)
+		}
 		return k8s.GetServiceLocalEndpoints(m.kubeClient, svc, addrType, matchNodeList)
 	}
 	return m.getNodeEndpoints(addrType, matchNodeList)

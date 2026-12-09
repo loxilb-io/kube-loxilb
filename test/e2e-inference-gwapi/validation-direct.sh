@@ -1312,6 +1312,112 @@ kubectl delete namespace runai runai-backend knative-serving runai-proj1 --wait=
 poll 30 served_by shop.example.com /api/x web-a
 check "direct-gw's routes are served as before" "$(served_by shop.example.com /api/x web-a && tls_served && echo yes)" "yes"
 
+echo "=== D20. the ingress service keeps its Gateway's annotations and traffic policy ==="
+# direct-gw's HTTPS listener goes through loxilb-ingress, behind an L4 rule of
+# its ingress service on each gateway. That rule is made from the Service's
+# loxilb.io/ annotations and its externalTrafficPolicy, and both are the
+# Gateway's to say, after the Service is made as well: its annotations are
+# the Service's, and loxilb.io/external-traffic-policy names the policy. What
+# is changed on the Service by hand is put back, and the Service says why: its
+# labels name the Gateway and kube-loxilb, and an event on it says what was
+# set from the Gateway.
+ING_SVC=direct-gw-ingress-service
+POLICY=loxilb.io/external-traffic-policy
+l4_rule() { # <gateway addr> -> the timeout and the number of endpoints of the HTTPS port's L4 rule
+  rules "$1" | jq -r --arg ip "$VIP" --argjson p "$TLS_PORT" \
+    '[.lbAttr[]? | select(.serviceArguments.externalIP==$ip and .serviceArguments.port==$p)
+      | "timeout=\(.serviceArguments.inactiveTimeOut) endpoints=\(.endpoints | length)"] | join(" ")'
+}
+l4_rules_are() { [[ "$(l4_rule "$IGW1_ADDR")" == "$1" && "$(l4_rule "$IGW2_ADDR")" == "$1" ]]; }
+svc_settings() { # the Service's loxilb.io/ annotations, without the prefix
+  kubectl -n web get svc "$ING_SVC" -o json | jq -r '[.metadata.annotations | to_entries[]
+    | select(.key | startswith("loxilb.io/")) | "\(.key | ltrimstr("loxilb.io/"))=\(.value)"] | sort | join(" ")'
+}
+svc_settings_are() { [[ "$(svc_settings)" == "$1" ]]; }
+svc_policy() { kubectl -n web get svc "$ING_SVC" -o jsonpath='{.spec.externalTrafficPolicy}'; }
+svc_policy_is() { [[ "$(svc_policy)" == "$1" ]]; }
+policy_event() {
+  kubectl -n web get events --field-selector involvedObject.kind=Gateway,involvedObject.name=direct-gw -o json |
+    jq -e '.items[] | select(.reason=="InvalidExternalTrafficPolicy")'
+}
+svc_label() { kubectl -n web get svc "$ING_SVC" -o json | jq -r --arg k "$1" '.metadata.labels[$k] // ""'; }
+svc_label_is() { [[ "$(svc_label "$1")" == "$2" ]]; }
+svc_said() { # <start of a message> -> how many times the Service's events of being set from its Gateway said it
+  kubectl -n web get events --field-selector "involvedObject.kind=Service,involvedObject.name=$ING_SVC,reason=SetFromGateway" -o json |
+    jq -r --arg m "$1" '[.items[] | select(.message | startswith($m)) | (.count // 1)] | add // 0'
+}
+svc_said_more() { (( $(svc_said "$1") > $2 )); } # <start of a message> <times before>
+
+poll 30 l4_rules_are "timeout=1800 endpoints=1"
+check "the L4 rule of the HTTPS port, on each gateway" "$(l4_rule "$IGW1_ADDR") / $(l4_rule "$IGW2_ADDR")" "timeout=1800 endpoints=1 / timeout=1800 endpoints=1"
+check "the Service has the Gateway's one setting and Cluster" "$(svc_settings) $(svc_policy)" "lbmode=onearm Cluster"
+check "its labels name the Gateway and kube-loxilb" \
+  "$(svc_label gateway.networking.k8s.io/gateway-name) $(svc_label app.kubernetes.io/managed-by)" "direct-gw kube-loxilb"
+
+kubectl -n web annotate gateway direct-gw loxilb.io/timeout=300 --overwrite >/dev/null
+poll 30 l4_rules_are "timeout=300 endpoints=1"
+check "an annotation the Gateway takes later is on its Service" "$(svc_settings)" "lbmode=onearm timeout=300"
+check "and in the rule on each gateway" "$(l4_rule "$IGW1_ADDR") / $(l4_rule "$IGW2_ADDR")" "timeout=300 endpoints=1 / timeout=300 endpoints=1"
+poll 20 tls_served
+check "the HTTPS listener is served with it" "$(tls_served && echo yes)" "yes"
+
+kubectl -n web annotate gateway direct-gw loxilb.io/timeout- >/dev/null
+poll 30 l4_rules_are "timeout=1800 endpoints=1"
+check "one the Gateway drops is off its Service" "$(svc_settings)" "lbmode=onearm"
+check "and out of the rule on each gateway" "$(l4_rule "$IGW1_ADDR") / $(l4_rule "$IGW2_ADDR")" "timeout=1800 endpoints=1 / timeout=1800 endpoints=1"
+
+# The Gateway dropping it was said in the same words: one more of them.
+WENT="annotation loxilb.io/timeout removed: Gateway web/direct-gw sets this Service's"
+SAID="$(svc_said "$WENT")"
+kubectl -n web annotate svc "$ING_SVC" loxilb.io/timeout=77 example.net/note=kept --overwrite >/dev/null
+poll 20 svc_settings_are "lbmode=onearm"
+poll 30 l4_rules_are "timeout=1800 endpoints=1"
+check "a loxilb.io/ annotation put on the Service by hand goes" "$(svc_settings)" "lbmode=onearm"
+check "and another one there stays" "$(kubectl -n web get svc "$ING_SVC" -o jsonpath='{.metadata.annotations.example\.net/note}')" "kept"
+check "the rule is the Gateway's again" "$(l4_rule "$IGW1_ADDR") / $(l4_rule "$IGW2_ADDR")" "timeout=1800 endpoints=1 / timeout=1800 endpoints=1"
+poll 20 svc_said_more "$WENT" "$SAID"
+check "an event on the Service says what went and which Gateway sets it" "$(svc_said_more "$WENT" "$SAID" && echo yes)" "yes"
+kubectl -n web annotate svc "$ING_SVC" example.net/note- >/dev/null
+
+kubectl -n web label svc "$ING_SVC" app.kubernetes.io/managed-by- >/dev/null
+poll 20 svc_label_is app.kubernetes.io/managed-by kube-loxilb
+check "a label of the two taken off by hand is back" "$(svc_label app.kubernetes.io/managed-by)" "kube-loxilb"
+
+kubectl -n web annotate gateway direct-gw "$POLICY=Local" --overwrite >/dev/null
+poll 20 svc_policy_is Local
+check "the Service takes the policy its Gateway asks for" "$(svc_policy)" "Local"
+check "its health check node port is there" "$(kubectl -n web get svc "$ING_SVC" -o json | jq -r '(.spec.healthCheckNodePort // 0) > 0')" "true"
+# The rule goes to the nodes that hold a loxilb-ingress pod, by the Service's
+# EndpointSlice: the one node here. For 10 s every request is answered.
+poll 20 tls_served
+POLICY_BAD=0
+for _ in $(seq 1 20); do
+  tls_served || POLICY_BAD=$((POLICY_BAD+1))
+  sleep 0.5
+done
+check "with Local the HTTPS listener is served, 20 requests over 10 s" "$POLICY_BAD" "0"
+check "its rule keeps the node of loxilb-ingress" "$(l4_rule "$IGW1_ADDR") / $(l4_rule "$IGW2_ADDR")" "timeout=1800 endpoints=1 / timeout=1800 endpoints=1"
+
+kubectl -n web annotate gateway direct-gw "$POLICY=node" --overwrite >/dev/null
+poll 20 svc_policy_is Cluster
+check "a value that is no policy leaves Cluster" "$(svc_policy)" "Cluster"
+poll 20 policy_event
+check "and is said in an event on the Gateway" "$(policy_event >/dev/null 2>&1 && echo yes)" "yes"
+
+kubectl -n web annotate gateway direct-gw "$POLICY-" >/dev/null
+kubectl -n web patch svc "$ING_SVC" --type=merge -p '{"spec":{"externalTrafficPolicy":"Local"}}' >/dev/null
+sleep 2
+poll 20 svc_policy_is Cluster
+check "a policy set on the Service by hand goes" "$(svc_policy)" "Cluster"
+check "with its health check node port" "$(kubectl -n web get svc "$ING_SVC" -o json | jq -r '.spec.healthCheckNodePort // 0')" "0"
+# Nothing but the policy was set then, which no earlier event starts with.
+poll 20 svc_said_more "externalTrafficPolicy set to Cluster: Gateway web/direct-gw sets this Service's" 0
+check "and an event on the Service says so" \
+  "$(svc_said_more "externalTrafficPolicy set to Cluster: Gateway web/direct-gw sets this Service's" 0 && echo yes)" "yes"
+poll 20 tls_served
+check "direct-gw's routes are served as before" "$(served_by shop.example.com /api/x web-a && tls_served && echo yes)" "yes"
+check "the HTTP port stays with the direct routes" "$(ingress_ports_are "$TLS_PORT" && echo yes)" "yes"
+
 echo
 if [[ $fails -eq 0 ]]; then
   echo "SCENARIO-e2e-direct [OK]"
