@@ -892,12 +892,10 @@ func (gm *GatewayManager) createIngressLbServiceFrom(ctx context.Context, gatewa
 	trafficPolicy, _ := ingressServiceTrafficPolicy(gateway)
 
 	if getErr == nil {
-		portsInLine := servicePortsEqual(existing.Spec.Ports, servicePorts)
-		if portsInLine && controlledBy(existing, gateway) && len(existing.Spec.Selector) == 0 &&
-			trafficPolicyOf(existing) == trafficPolicy &&
-			maps.Equal(existing.Annotations, gm.ingressServiceAnnotations(gateway, existing.Annotations)) {
+		if _, differs, _ := gm.ingressServiceAsAsked(gateway, existing, servicePorts, trafficPolicy); !differs {
 			return existing, nil
 		}
+		portsInLine := servicePortsEqual(existing.Spec.Ports, servicePorts)
 
 		// Controlled by the Gateway, so the load-balancer manager lets it
 		// share the Gateway's address and ports with the direct routes while
@@ -905,17 +903,10 @@ func (gm *GatewayManager) createIngressLbServiceFrom(ctx context.Context, gatewa
 		// same Service's status, so a stale copy is read again rather than
 		// failing the Gateway on it.
 		var svc *corev1.Service
+		var said []string
 		err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-			updated := existing.DeepCopy()
-			updated.Spec.Ports = servicePorts
-			updated.OwnerReferences = gatewayControllerRef(gateway)
-			// Its endpoints are written by this manager (ingress_endpoints.go).
-			updated.Spec.Selector = nil
-			updated.Annotations = gm.ingressServiceAnnotations(gateway, existing.Annotations)
-			// Written only when it differs: an unset policy is Cluster.
-			if trafficPolicyOf(updated) != trafficPolicy {
-				updated.Spec.ExternalTrafficPolicy = trafficPolicy
-			}
+			var updated *corev1.Service
+			updated, _, said = gm.ingressServiceAsAsked(gateway, existing, servicePorts, trafficPolicy)
 			var err error
 			svc, err = gm.kubeClient.CoreV1().Services(updated.Namespace).Update(ctx, updated, metav1.UpdateOptions{})
 			if errors.IsConflict(err) {
@@ -928,6 +919,7 @@ func (gm *GatewayManager) createIngressLbServiceFrom(ctx context.Context, gatewa
 		if err != nil {
 			return nil, err
 		}
+		gm.recordSetFromGateway(svc, gateway, said)
 		if portsInLine {
 			klog.Infof("service %s/%s updated to match the gateway's annotations and traffic policy (%s)", svc.Namespace, svc.Name, trafficPolicyOf(svc))
 		} else {
@@ -938,9 +930,7 @@ func (gm *GatewayManager) createIngressLbServiceFrom(ctx context.Context, gatewa
 
 	newService.SetAnnotations(gm.ingressServiceAnnotations(gateway, nil))
 
-	newService.SetLabels(map[string]string{
-		"implementation": implementation,
-	})
+	newService.SetLabels(ingressServiceLabels(gateway, nil))
 	newService.OwnerReferences = gatewayControllerRef(gateway)
 
 	loadBalancerClass := gm.networkConfig.LoxilbLoadBalancerClass

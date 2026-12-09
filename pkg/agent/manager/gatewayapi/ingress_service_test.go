@@ -2,6 +2,8 @@ package gatewayapi
 
 import (
 	"context"
+	"fmt"
+	"maps"
 	"strings"
 	"testing"
 
@@ -42,6 +44,28 @@ func serviceWrites(gm *GatewayManager) int {
 		}
 	}
 	return n
+}
+
+// saidOn - the events recorded so far.
+func saidOn(events *record.FakeRecorder) []string {
+	var said []string
+	for {
+		select {
+		case e := <-events.Events:
+			said = append(said, e)
+		default:
+			return said
+		}
+	}
+}
+
+// handEdit - svc as someone other than its Gateway leaves it.
+func handEdit(t *testing.T, gm *GatewayManager, svc *corev1.Service, edit func(*corev1.Service)) {
+	t.Helper()
+	edit(svc)
+	if _, err := gm.kubeClient.CoreV1().Services(svc.Namespace).Update(context.Background(), svc, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestIngressServiceTrafficPolicy(t *testing.T) {
@@ -294,5 +318,118 @@ func TestAChangeToTheIngressServiceQueuesItsGateway(t *testing.T) {
 	}
 	if gm.queue.Len() != 0 {
 		t.Errorf("queued %d Gateways for Services that are not an ingress service of one", gm.queue.Len())
+	}
+}
+
+// The ingress service says whose it is where kubectl describe shows it: the
+// label the Gateway API asks of what is made for a Gateway, and Kubernetes'
+// label for what manages an object. A Service made before them takes them.
+func TestTheIngressServiceIsLabelledWithItsGateway(t *testing.T) {
+	gw := directGateway()
+	gm := gatewayTestManager(t, nil, []*v1.Gateway{gw})
+	want := map[string]string{
+		"implementation":                         "kube-loxilb",
+		"gateway.networking.k8s.io/gateway-name": "gw",
+		"app.kubernetes.io/managed-by":           "kube-loxilb",
+	}
+
+	svc := syncedIngressService(t, gm, gw)
+	if !maps.Equal(svc.Labels, want) {
+		t.Errorf("a new ingress service has labels %v, want %v", svc.Labels, want)
+	}
+
+	// As an earlier kube-loxilb made it, and with a label of someone else's.
+	handEdit(t, gm, svc, func(svc *corev1.Service) {
+		svc.Labels = map[string]string{"implementation": "kube-loxilb", "example.com/team": "infra"}
+	})
+	want["example.com/team"] = "infra"
+	if svc = syncedIngressService(t, gm, gw); !maps.Equal(svc.Labels, want) {
+		t.Errorf("an ingress service made before the labels has %v, want %v", svc.Labels, want)
+	}
+
+	// Changed and taken off by hand.
+	handEdit(t, gm, svc, func(svc *corev1.Service) {
+		svc.Labels[gatewayNameLabel] = "another"
+		delete(svc.Labels, managedByLabel)
+	})
+	if svc = syncedIngressService(t, gm, gw); !maps.Equal(svc.Labels, want) {
+		t.Errorf("after its labels were changed by hand it has %v, want %v", svc.Labels, want)
+	}
+
+	gm.kubeClient.(*fake.Clientset).ClearActions()
+	syncedIngressService(t, gm, gw)
+	if n := serviceWrites(gm); n != 0 {
+		t.Errorf("wrote the labelled Service %d times with nothing to change", n)
+	}
+}
+
+// What is put on the ingress service by hand goes, and the Service says so
+// in an event: what was changed, which Gateway sets it, and that it is
+// changed there. Nothing else tells the one who put it there why it is gone.
+func TestWhatIsSetOnTheIngressServiceFromItsGatewayIsSaidOnIt(t *testing.T) {
+	gw := annotatedGateway(map[string]string{"loxilb.io/lbmode": "onearm"})
+	gm := gatewayTestManager(t, nil, []*v1.Gateway{gw})
+	events := record.NewFakeRecorder(20)
+	gm.eventRecorder = events
+
+	svc := syncedIngressService(t, gm, gw)
+	if said := saidOn(events); len(said) != 0 {
+		t.Fatalf("events for a Service that was made, not changed: %v", said)
+	}
+
+	handEdit(t, gm, svc, func(svc *corev1.Service) {
+		svc.Annotations["loxilb.io/timeout"] = "60"
+		svc.Annotations["loxilb.io/lbmode"] = "fullnat"
+		svc.Annotations["example.net/note"] = "kept"
+		svc.Spec.ExternalTrafficPolicy = corev1.ServiceExternalTrafficPolicyTypeLocal
+		delete(svc.Labels, managedByLabel)
+	})
+	svc = syncedIngressService(t, gm, gw)
+	want := "Normal SetFromGateway annotation loxilb.io/lbmode set, annotation loxilb.io/timeout removed, " +
+		"externalTrafficPolicy set to Cluster, label app.kubernetes.io/managed-by set: " +
+		"Gateway infra/gw sets this Service's loxilb.io/ annotations and externalTrafficPolicy. " +
+		"Change them on the Gateway; the policy is its loxilb.io/external-traffic-policy annotation"
+	if said := saidOn(events); len(said) != 1 || said[0] != want {
+		t.Errorf("events:\n %s\nwant one:\n %s", strings.Join(said, "\n "), want)
+	}
+
+	// The Gateway's own change is said the same way: the Service cannot
+	// tell the two apart, and what it says is so for both.
+	gw.Annotations[externalTrafficPolicyAnnotation] = "Local"
+	svc = syncedIngressService(t, gm, gw)
+	if said := saidOn(events); len(said) != 1 ||
+		!strings.Contains(said[0], "annotation loxilb.io/external-traffic-policy set, externalTrafficPolicy set to Local: Gateway infra/gw ") {
+		t.Errorf("events after the Gateway asked for Local: %v", said)
+	}
+
+	// In line: nothing to say.
+	syncedIngressService(t, gm, gw)
+	if said := saidOn(events); len(said) != 0 {
+		t.Errorf("events for a Service that was not written: %v", said)
+	}
+
+	// Its ports are put back without one: with direct routes they come and
+	// go with the routes.
+	handEdit(t, gm, svc, func(svc *corev1.Service) { svc.Spec.Ports[0].Port++ })
+	gm.kubeClient.(*fake.Clientset).ClearActions()
+	if back := syncedIngressService(t, gm, gw); back.Spec.Ports[0].Port != svc.Spec.Ports[0].Port-1 {
+		t.Errorf("port %d was not put back", back.Spec.Ports[0].Port)
+	}
+	if said, n := saidOn(events), serviceWrites(gm); len(said) != 0 || n != 1 {
+		t.Errorf("%d writes and events %v for ports alone, want one write and no event", n, said)
+	}
+
+	// More than an event should list.
+	svc = syncedIngressService(t, gm, gw)
+	handEdit(t, gm, svc, func(svc *corev1.Service) {
+		for i := 0; i < mostChangesSaid+3; i++ {
+			svc.Annotations[fmt.Sprintf("loxilb.io/x%02d", i)] = "y"
+		}
+	})
+	syncedIngressService(t, gm, gw)
+	said := saidOn(events)
+	if len(said) != 1 || strings.Count(said[0], " removed") != mostChangesSaid ||
+		!strings.Contains(said[0], fmt.Sprintf("annotation loxilb.io/x%02d removed, and 3 more: Gateway", mostChangesSaid-1)) {
+		t.Errorf("events for %d changes: %v", mostChangesSaid+3, said)
 	}
 }
