@@ -242,9 +242,27 @@ and the gateway does the rest.
   see [Endpoint Picker annotations](#endpoint-picker-annotations).
 
 **Model routing needs a lookup key.** The gateway's userspace proxy finds an endpoint pool by
-host, path prefix and match mode, so a rule carrying inference settings is given `host` = its
-external IP, `path_prefix` = `/` and `path_match_mode` = `prefix`. Without them the rule is
-accepted, reads back correctly, and answers every request with `model_unavailable`.
+host, path prefix and match mode, so a rule carrying inference settings is given `path_prefix` =
+`/` and `path_match_mode` = `prefix`. Without them the rule is accepted, reads back correctly, and
+answers every request with `model_unavailable`.
+
+**The rule names no host.** It serves every request that reaches its listener, whatever `Host` the
+request carries: the listener's address, a DNS name for it, or the name a proxy or NAT in front of
+it left in place. A rule that named a host - it used to be the external IP - answered every other
+`Host` with `503 no_route`.
+
+- **Which gateway.** A gateway that lists `"wildcard_host"` in the `features` of
+  `GET /netlox/v1/version` finds a rule without a host for any `Host`, after the rules that name
+  it, and is sent the rule so. A gateway that does not would match it against no request: it is
+  still sent the rule with `host` = its external IP, and serves only requests whose `Host` is that
+  address. The same holds with `--appendEPs`, where the rule is shared with other clusters.
+- **Upgrading.** Nothing to do by hand. On its first sync kube-loxilb installs the rule without a
+  host on each gateway and then deletes the one under the external IP from it; between the two the
+  gateway holds both, with the same endpoints. A gateway replaced by a build without the feature
+  is moved back the same way.
+- **An InferencePool's route.** The `hostnames` of an HTTPRoute that sends to a pool decide which
+  listeners the route attaches to. They are not on the rule: once the pool has a listener, it
+  serves every `Host` on that listener's port, not only the route's hostnames.
 
 **The pool takes the listener.** A Gateway with HTTP/HTTPS listeners normally also gets a
 `<gateway>-ingress-service` pointing at the loxilb-ingress pods. A listener that an InferencePool
