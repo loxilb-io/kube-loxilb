@@ -81,6 +81,16 @@ type fakeLoxiLB struct {
 
 	mu     sync.Mutex
 	bodies []string
+	// calls - the load-balancer POSTs and DELETEs received, in order.
+	calls []fakeCall
+}
+
+// fakeCall - one load-balancer request a fake received: its method, and for
+// a DELETE the URL that names the rule.
+type fakeCall struct {
+	method string
+	path   string
+	query  url.Values
 }
 
 type fakeAnswer struct {
@@ -205,6 +215,7 @@ func newFakeLoxiLB(t *testing.T, product string) *fakeLoxiLB {
 		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/netlox/v1/config/loadbalancer/"):
 			f.mu.Lock()
 			f.deletes++
+			f.calls = append(f.calls, fakeCall{method: r.Method, path: r.URL.Path, query: r.URL.Query()})
 			status, result := f.deleteStatus, f.deleteResult
 			if status == 0 {
 				f.dropRules(r.URL)
@@ -254,6 +265,7 @@ func newFakeLoxiLB(t *testing.T, product string) *fakeLoxiLB {
 			}
 			f.mu.Lock()
 			f.bodies = append(f.bodies, string(body))
+			f.calls = append(f.calls, fakeCall{method: r.Method, path: r.URL.Path})
 			answer := fakeAnswer{status: f.createStatus, result: f.createResult}
 			if len(f.createAnswers) > 0 {
 				answer, f.createAnswers = f.createAnswers[0], f.createAnswers[1:]
@@ -807,6 +819,8 @@ func TestReportGPUDisarmedBlipDoesNotFabricateTransition(t *testing.T) {
 }
 
 // rejectingLoxiLB answers the load-balancer POST with a loxilb-shaped error.
+// It holds no rule: a DELETE is answered as the gateway answers one that
+// names no rule.
 func rejectingLoxiLB(t *testing.T, status int, reason string) *httptest.Server {
 	t.Helper()
 
@@ -821,6 +835,11 @@ func rejectingLoxiLB(t *testing.T, status int, reason string) *httptest.Server {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodDelete {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = fmt.Fprint(w, `{"result":"no-rule error"}`)
+			return
+		}
 		w.WriteHeader(status)
 		_, _ = fmt.Fprintf(w, `{"result":%q}`, reason)
 	}))

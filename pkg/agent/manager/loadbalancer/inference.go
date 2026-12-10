@@ -435,22 +435,32 @@ type pdPool struct {
 	nixlPort int32
 }
 
-// inferenceRoutingKey - host, path prefix and match mode for an inference rule.
+// inferenceRoutingKey - path prefix and match mode for an inference rule.
 //
 // The gateway's userspace proxy looks an endpoint pool up by a key built from
-// these three. A rule that leaves them empty is accepted, reads back over REST
-// exactly like a working one, and then answers every request with
-// model_unavailable, because the lookup key never matches. Nothing else in
+// the rule's host, path prefix and match mode, against a request's Host and
+// path. An inference rule takes every path of its listener, so its path is
+// "/" as a prefix. A rule sent neither was accepted, read back over REST
+// exactly like a working one, and then answered every request with
+// model_unavailable, because the lookup key never matched. Nothing else in
 // kube-loxilb sets them, so an inference rule fills them in itself.
 //
-// Empty for every other service: adding a host and a path to a plain L4 rule
-// would change what it matches.
-func inferenceRoutingKey(externalIP string, aiArgs api.AIArgs, sel api.EpSelect) (host, pathPrefix string, matchMode api.PathMatchModeType) {
+// It has no host, so that it takes every Host too: the gateway finds a rule
+// without one for whatever Host a request carries, after the rules that name
+// it. A client reaches the listener by a DNS name, through NAT or behind
+// another proxy as well as by its address, and a host on the rule - it used
+// to be the external IP - answers all of those 503 no_route. What that means
+// for peers that held the rule under the external IP, or still need it so,
+// is in hostless_rule.go.
+//
+// Empty for every other service: adding a path to a plain L4 rule would
+// change what it matches.
+func inferenceRoutingKey(aiArgs api.AIArgs, sel api.EpSelect) (pathPrefix string, matchMode api.PathMatchModeType) {
 	if !aiArgs.IsSet() && !sel.IsInferenceGatewayOnly() {
-		return "", "", ""
+		return "", ""
 	}
 
-	return externalIP, "/", api.PathMatchModePrefix
+	return "/", api.PathMatchModePrefix
 }
 
 // parsePDPools - read the prefill and decode pool definitions from annotations.
