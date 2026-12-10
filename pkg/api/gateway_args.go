@@ -47,6 +47,10 @@ type GatewayArgs struct {
 	// separate dataplane slot; the two do not collide.
 	BackendCaCertID     string `json:"backend_ca_cert_id,omitempty"`
 	BackendClientCertID string `json:"backend_client_cert_id,omitempty"`
+	// BackendTLSServerName - the DNS name sent as SNI to every endpoint, and
+	// expected of its certificate when mtls_backend.verify_server_cert is
+	// true. At most 253 bytes.
+	BackendTLSServerName string `json:"backend_tls_server_name,omitempty"`
 }
 
 // IsSet - whether any of these carry a value.

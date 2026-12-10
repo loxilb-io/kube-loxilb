@@ -31,6 +31,10 @@ func (r *RESTClient) POST(resource string) *LoxiRequest {
 	return r.CreateRequest(http.MethodPost, resource)
 }
 
+func (r *RESTClient) PUT(resource string) *LoxiRequest {
+	return r.CreateRequest(http.MethodPut, resource)
+}
+
 func (r *RESTClient) DELETE(resource string) *LoxiRequest {
 	return r.CreateRequest(http.MethodDelete, resource)
 }
