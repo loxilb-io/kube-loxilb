@@ -60,6 +60,60 @@ func TestDeleteLoadBalancerTreatsMissingRuleAsDeleted(t *testing.T) {
 	}
 }
 
+// A gateway route without a host - one whose HTTPRoute names no hostname - is
+// keyed by its path alone. Its delete has to name that path: the gateway looks
+// up another key otherwise, answers 404, and keeps the rule, which deleteLB
+// reads as a rule already gone.
+func TestDeleteLBRemovesARouteWithoutAHost(t *testing.T) {
+	gw := gatewayPeer(t)
+	peer := gw.client(t)
+	m := &Manager{networkConfig: &config.NetworkConfig{}}
+	route := routeWithoutAHost()
+
+	if err := m.installLB(peer, route, false); err != nil {
+		t.Fatalf("installLB: %v", err)
+	}
+	if gw.storedRule(t) == nil {
+		t.Fatal("the gateway did not keep the route")
+	}
+	if err := m.deleteLB(peer, route); err != nil {
+		t.Fatalf("deleteLB: %v", err)
+	}
+	if rule := gw.storedRule(t); rule != nil {
+		t.Errorf("the gateway still has the route after its delete: %v", rule)
+	}
+}
+
+// DeleteAllLoadBalancer sends the same delete, and takes such a route off the
+// gateway as well.
+func TestDeleteAllLoadBalancerRemovesARouteWithoutAHost(t *testing.T) {
+	gw := gatewayPeer(t)
+	peer := gw.client(t)
+	route := routeWithoutAHost()
+	m := deleteManager(peer)
+	m.lbCache[GenKey("llm", "vllm")].LbServicePairs["pair"].LbModelList = []api.LoadBalancerModel{route}
+
+	if err := m.installLB(peer, route, false); err != nil {
+		t.Fatalf("installLB: %v", err)
+	}
+	m.DeleteAllLoadBalancer()
+	if rule := gw.storedRule(t); rule != nil {
+		t.Errorf("the gateway still has the route after every rule was deleted: %v", rule)
+	}
+}
+
+// routeWithoutAHost - the rule of a gateway route whose HTTPRoute names no
+// hostname: a path on the listener, and no host.
+func routeWithoutAHost() api.LoadBalancerModel {
+	return api.LoadBalancerModel{
+		Service: api.LoadBalancerService{
+			ExternalIP: "10.0.0.10", Port: 80, Protocol: "tcp", Mode: api.LBModeFullProxy,
+			PathPrefix: "/", PathMatchMode: api.PathMatchModePrefix, GatewayRoute: true,
+		},
+		Endpoints: []api.LoadBalancerEndpoint{{EndpointIP: "10.1.0.1", TargetPort: 8000, Weight: 1}},
+	}
+}
+
 // With appended endpoints the delete is a detach POST, and a missing rule
 // answers 404 there too.
 func TestDeleteLoadBalancerDetachTreatsMissingRuleAsDeleted(t *testing.T) {

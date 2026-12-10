@@ -63,8 +63,8 @@ type fakeLoxiLB struct {
 	createAnswers []fakeAnswer
 
 	// rules holds what a successful POST stored, by its serviceArguments.id,
-	// for GET /config/loadbalancer/id/{id}; DELETE removes the rules on its
-	// address, port and protocol. Tests can seed it with what a peer kept.
+	// for GET /config/loadbalancer/id/{id}; DELETE removes the rules whose
+	// key it names (dropRules). Tests can seed it with what a peer kept.
 	rules map[string]map[string]any
 	// dropFields are left out when a rule is stored, as a gateway build that
 	// does not know them would.
@@ -112,22 +112,43 @@ func (f *fakeLoxiLB) storeRule(body []byte) {
 	f.rules[id] = model.Service
 }
 
-// dropRules - remove the stored rules a DELETE names by address, port and
-// protocol, and by model: one that names none matches only rules naming none.
+// dropRules - remove the stored rules a DELETE names, by everything the
+// gateway keys a rule by: address, port and protocol, and the host, path
+// prefix, match mode and model. A delete that leaves one of the last four out
+// matches only the rules without it. The form without /hosturl/ names no host
+// and no path; in the /hosturl/ form "any" stands for no host.
 func (f *fakeLoxiLB) dropRules(u *url.URL) {
 	parts := strings.Split(u.Path, "/")
 	key := map[string]string{}
 	for i := 0; i+1 < len(parts); i++ {
 		switch parts[i] {
-		case "externalipaddress", "port", "protocol":
+		case "hosturl", "externalipaddress", "port", "protocol":
 			key[parts[i]] = parts[i+1]
 		}
 	}
+	host := key["hosturl"]
+	if host == "any" {
+		host = ""
+	}
+	query := u.Query()
+	field := func(rule map[string]any, name string) string {
+		s, _ := rule[name].(string)
+		return s
+	}
+	// The gateway keys a rule sent no match mode, or "disabled", alike.
+	matchMode := func(mode string) string {
+		if mode == "disabled" {
+			return ""
+		}
+		return mode
+	}
 	for id, rule := range f.rules {
-		model, _ := rule["model_name"].(string)
 		if fmt.Sprint(rule["externalIP"]) == key["externalipaddress"] &&
 			fmt.Sprint(rule["port"]) == key["port"] && fmt.Sprint(rule["protocol"]) == key["protocol"] &&
-			model == u.Query().Get("model_name") {
+			strings.EqualFold(field(rule, "host"), host) &&
+			field(rule, "path_prefix") == query.Get("path_prefix") &&
+			matchMode(field(rule, "path_match_mode")) == matchMode(query.Get("path_match_mode")) &&
+			field(rule, "model_name") == query.Get("model_name") {
 			delete(f.rules, id)
 		}
 	}
