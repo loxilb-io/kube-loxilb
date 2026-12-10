@@ -104,6 +104,11 @@ type MtlsFrontend struct {
 	ClientCaPath string `json:"client_ca_path,omitempty"`
 	// ClientCaCertData - Base64 encoded client CA certificate data (for K8s secrets)
 	ClientCaCertData string `json:"client_ca_cert_data,omitempty"`
+	// ClientCaCertId - loxilb-inference-gateway only: the /config/cert ID
+	// (usage "ca") of the CA bundle. The gateway refuses it with 400 alongside
+	// ClientCaPath or ClientCaCertData. A build takes it when it reports
+	// CapabilityFrontendClientCACertID ready.
+	ClientCaCertId string `json:"client_ca_cert_id,omitempty"`
 	// RequireClientCn - Enable Common Name (CN) verification
 	RequireClientCn *bool `json:"require_client_cn,omitempty"`
 	// ClientCnPattern - CN pattern for verification (supports wildcard, e.g., "*.corp.com")
@@ -124,6 +129,62 @@ type MtlsBackend struct {
 	ClientCertData string `json:"client_cert_data,omitempty"`
 	// ClientKeyData - Base64 encoded client key data
 	ClientKeyData string `json:"client_key_data,omitempty"`
+}
+
+// TLS effective status values: whether a rule's listener runs the TLS policy
+// the rule asks for.
+const (
+	// TLSEffectiveApplied - it does.
+	TLSEffectiveApplied = "applied"
+	// TLSEffectivePending - the rule has no listener in the data plane yet.
+	TLSEffectivePending = "pending"
+	// TLSEffectiveFailed - the listener runs another policy, which the other
+	// members describe: it could not load material replaced under the same
+	// ID, or a restored rule disagrees with the rules on its listener.
+	TLSEffectiveFailed = "failed"
+	// TLSEffectiveUnsupported - the gateway was built without
+	// client-certificate support.
+	TLSEffectiveUnsupported = "unsupported"
+)
+
+// FrontendTLSEffective - how the listener of a rule verifies its clients, as
+// loxilb-inference-gateway reports it on GET for mode=4 rules with security 1
+// or 2. Read only: the gateway ignores it on input. Rules that share a listener
+// report the same one.
+type FrontendTLSEffective struct {
+	// Status - one of the TLSEffective values.
+	Status string `json:"status,omitempty"`
+	// ClientCa - the certificate ID of the CA bundle, "inline" for one sent in
+	// client_ca_cert_data, otherwise its file path; "none" when no client
+	// certificate is verified.
+	ClientCa        string `json:"client_ca,omitempty"`
+	ClientCertMode  string `json:"client_cert_mode,omitempty"`
+	RequireClientCn bool   `json:"require_client_cn"`
+	ClientCnPattern string `json:"client_cn_pattern,omitempty"`
+	// Generation - how many times the listener's frontend context was
+	// replaced in place.
+	Generation int64 `json:"generation"`
+}
+
+// BackendTLSEffective - the TLS policy of the leg from a rule's listener to
+// its endpoints, as loxilb-inference-gateway reports it on GET for mode=4
+// rules with security=2. Read only, like FrontendTLSEffective.
+type BackendTLSEffective struct {
+	// Status - one of the TLSEffective values.
+	Status string `json:"status,omitempty"`
+	// Verify - endpoint certificates are verified.
+	Verify bool `json:"verify"`
+	// Ca - the certificate ID of the CA bundle in use, or "none".
+	Ca string `json:"ca,omitempty"`
+	// ClientCert - a client certificate is presented to endpoints.
+	ClientCert   bool   `json:"client_cert"`
+	ClientCertId string `json:"client_cert_id,omitempty"`
+	// ServerName - sent as SNI and expected of an endpoint's certificate;
+	// empty when the endpoint's address is expected.
+	ServerName string `json:"server_name,omitempty"`
+	// Generation - how many times the listener's backend context was
+	// replaced in place.
+	Generation int64 `json:"generation"`
 }
 
 type LoadBalancerListModel struct {
@@ -181,6 +242,12 @@ type LoadBalancerService struct {
 	PathMatchMode   PathMatchModeType   `json:"path_match_mode,omitempty"`
 	MtlsFrontend    *MtlsFrontend       `json:"mtls_frontend,omitempty"`
 	MtlsBackend     *MtlsBackend        `json:"mtls_backend,omitempty"`
+	// FrontendTLSEffective, BackendTLSEffective - what the gateway's listener
+	// runs, on GET only. Never set them on a rule sent: the gateway ignores
+	// them, and they say nothing about what was asked for, so a rule read back
+	// is not compared on them.
+	FrontendTLSEffective *FrontendTLSEffective `json:"frontend_tls_effective,omitempty"`
+	BackendTLSEffective  *BackendTLSEffective  `json:"backend_tls_effective,omitempty"`
 	// GatewayRoute - the rule serves an HTTPRoute directly on a Gateway
 	// listener. Never sent: kube-loxilb keeps it to send such a rule to
 	// loxilb-inference-gateway peers only.

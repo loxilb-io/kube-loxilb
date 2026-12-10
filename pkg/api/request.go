@@ -22,6 +22,8 @@ type LoxiRequest struct {
 	contentType string
 	err         error
 	client      *RESTClient
+	// byStatus - judge the answer by its status alone (ByStatus).
+	byStatus bool
 }
 
 type LoxiResult struct {
@@ -99,6 +101,18 @@ func (l *LoxiRequest) SubResource(subresources ...string) *LoxiRequest {
 	return l
 }
 
+// ByStatus - take any 2xx answer as success, whatever its body, and keep the
+// body; any other answer is an *APIError with the status and loxilb's reason.
+//
+// Do otherwise takes an answer to anything but GET as success only when it is
+// 200 with `result: "Success"`, which is how the older endpoints answer. The
+// certificate endpoints answer 201 with the new ID, 200 with no body and 204,
+// none of which that reads as success.
+func (l *LoxiRequest) ByStatus() *LoxiRequest {
+	l.byStatus = true
+	return l
+}
+
 func (l *LoxiRequest) Do(ctx context.Context) *LoxiResponse {
 	result := LoxiResult{}
 	if l.err != nil {
@@ -134,6 +148,18 @@ func (l *LoxiRequest) Do(ctx context.Context) *LoxiResponse {
 	respByte, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return &LoxiResponse{statusCode: resp.StatusCode, err: err}
+	}
+
+	if l.byStatus {
+		response := &LoxiResponse{
+			statusCode:  resp.StatusCode,
+			body:        respByte,
+			contentType: resp.Header.Get("content-Type"),
+		}
+		if resp.StatusCode < 200 || resp.StatusCode > 299 {
+			response.err = &APIError{StatusCode: resp.StatusCode, Message: resultMessage(respByte, resp.StatusCode)}
+		}
+		return response
 	}
 
 	// For non-GET requests, validate response

@@ -403,6 +403,14 @@ func (l *LoxiClient) SniCert() *SniCertAPI {
 	return newSniCertAPI(l.GetRESTClient())
 }
 
+func (l *LoxiClient) Cert() *CertAPI {
+	return newCertAPI(l.GetRESTClient())
+}
+
+func (l *LoxiClient) Capabilities() *CapabilitiesAPI {
+	return newCapabilitiesAPI(l.GetRESTClient())
+}
+
 func (l *LoxiClient) GetRESTClient() *RESTClient {
 	if l == nil {
 		return nil
