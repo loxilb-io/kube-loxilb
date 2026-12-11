@@ -361,6 +361,10 @@ func (l *LoadBalancerAPI) Create(ctx context.Context, lbModel LoxiModel) error {
 	return nil
 }
 
+// deleteAnyHost - what the /hosturl/ form of a delete carries for a rule
+// without a host.
+const deleteAnyHost = "any"
+
 // Delete - remove a rule from loxilb.
 //
 // The URL has to name every field loxilb keys the rule by, and that is more
@@ -368,14 +372,20 @@ func (l *LoadBalancerAPI) Create(ctx context.Context, lbModel LoxiModel) error {
 // <hostUrl><port><l3><l4>, and loxilb-inference-gateway folds path_prefix,
 // path_match_mode and model_name into it as well. A URL that leaves any of
 // them out looks up a key that was never inserted, which comes back as 404
-// "no-rule error": the rule stays programmed and the caller retries forever.
+// "no-rule error": the rule stays programmed, and a caller that reads 404 as
+// a rule already gone never learns of it.
 //
-// A rule with no host keeps the plain L4 URL, which is every ordinary service.
-// One with a host goes through the /hosturl/ form, which carries the rest as
-// query params, model_name among them. That is what separates two rules
-// sharing a VIP and port under different model names: a delete that omits
-// model_name matches only the rule naming no model, so sending it is what
-// stops one pool's teardown from taking the other pool's rule with it.
+// A rule with no host and no path keeps the plain L4 URL, which is every
+// ordinary service. One with either goes through the /hosturl/ form, which
+// carries the rest as query params, model_name among them. That is what
+// separates two rules sharing a VIP and port under different model names: a
+// delete that omits model_name matches only the rule naming no model, so
+// sending it is what stops one pool's teardown from taking the other pool's
+// rule with it.
+//
+// A rule with a path and no host - a route without hostnames, an inference
+// rule that takes every Host - is named there by the host "any", which the
+// gateway reads as none. The plain URL cannot name its path.
 func (l *LoadBalancerAPI) Delete(ctx context.Context, lbModel LoxiModel) error {
 	queryParam, err := l.MakeQueryParam(lbModel)
 	if err != nil {
@@ -383,16 +393,23 @@ func (l *LoadBalancerAPI) Delete(ctx context.Context, lbModel LoxiModel) error {
 	}
 
 	deleteKey := l.deleteKey
-	if service, ok := lbModel.GetKeyStruct().(*LoadBalancerService); ok && service.Host != "" {
+	keyModel := lbModel
+	if service, ok := lbModel.GetKeyStruct().(*LoadBalancerService); ok && (service.Host != "" || service.PathPrefix != "") {
 		deleteKey = append([]string{"hosturl"}, deleteKey...)
 		queryParam["path_prefix"] = service.PathPrefix
 		queryParam["path_match_mode"] = string(service.PathMatchMode)
 		if service.ModelName != "" {
 			queryParam["model_name"] = service.ModelName
 		}
+		if service.Host == "" {
+			// On a copy: the caller's rule keeps no host.
+			anyHost := *service
+			anyHost.Host = deleteAnyHost
+			keyModel = &anyHost
+		}
 	}
 
-	subresources, err := l.MakeDeletedSubResource(deleteKey, lbModel)
+	subresources, err := l.MakeDeletedSubResource(deleteKey, keyModel)
 	if err != nil {
 		return err
 	}

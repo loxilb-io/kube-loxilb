@@ -68,7 +68,9 @@ func TestInstallLBSendsAStableIDToGatewaysOnly(t *testing.T) {
 	}
 }
 
-// The usual case: stored as sent, read back once, nothing else.
+// The usual case: stored as sent, read back once, and not added again. The
+// one DELETE is not the read-back's: it names the rule under its other key,
+// as the install of an inference rule does (hostless_rule.go).
 func TestReadBackAcceptsARuleStoredAsSent(t *testing.T) {
 	gw := authGateway(t)
 	m := &Manager{}
@@ -76,8 +78,11 @@ func TestReadBackAcceptsARuleStoredAsSent(t *testing.T) {
 	if err := m.installLB(gw.client(t), authLoadBalancerModel(api.APIKeyAuthJWT, "kc"), false); err != nil {
 		t.Fatalf("installLB: %v", err)
 	}
-	if posts, deletes, readBacks := gw.counts(); posts != 1 || deletes != 0 || readBacks != 1 {
-		t.Errorf("posts %d, deletes %d, read-backs %d; want 1, 0, 1", posts, deletes, readBacks)
+	if posts, deletes, readBacks := gw.counts(); posts != 1 || deletes != 1 || readBacks != 1 {
+		t.Errorf("posts %d, deletes %d, read-backs %d; want 1, 1, 1", posts, deletes, readBacks)
+	}
+	if gw.storedRule(t) == nil {
+		t.Error("the rule read back as sent is gone")
 	}
 }
 
@@ -105,17 +110,24 @@ func TestReadBackReplacesAStalePolicy(t *testing.T) {
 	gw := authGateway(t)
 	peer := gw.client(t)
 	m := &Manager{}
-	if err := m.installLB(peer, authLoadBalancerModel(api.APIKeyAuthJWT, "kc"), false); err != nil {
+	withPolicy := authLoadBalancerModel(api.APIKeyAuthJWT, "kc")
+	withPolicy.Service.ModelName = "qwen3-32b"
+	if err := m.installLB(peer, withPolicy, false); err != nil {
 		t.Fatalf("first install: %v", err)
 	}
 
-	// The annotations go. The policy is no part of the id, so the peer still
-	// holds the rule with the policy under the id the new rule carries, and
-	// the replace leaves the omitted fields as they were.
+	// The annotations go, and the Service is left an inference rule by its
+	// model. The policy is no part of the id, so the peer still holds the
+	// rule with the policy under the id the new rule carries, and the replace
+	// leaves the omitted fields as they were.
 	plainRule := authLoadBalancerModel("", "")
-	if api.RuleID(&plainRule.Service) != gw.storedRule(t)["id"] {
+	plainRule.Service.ModelName = "qwen3-32b"
+	// This gateway is sent an inference rule under its external IP.
+	asSent := underItsExternalIP(plainRule)
+	if api.RuleID(&asSent.Service) != gw.storedRule(t)["id"] {
 		t.Fatal("the policy changed the rule's id")
 	}
+	_, deletesBefore, _ := gw.counts()
 	gw.mu.Lock()
 	gw.createAnswers = []fakeAnswer{{status: http.StatusConflict, result: "lbrule-exists error"}}
 	gw.mu.Unlock()
@@ -126,8 +138,10 @@ func TestReadBackReplacesAStalePolicy(t *testing.T) {
 	if got := gw.storedRule(t); got["api_key_auth"] != nil || got["jwt_auth_profile"] != nil {
 		t.Errorf("the peer still holds the old policy: %v", got)
 	}
-	if _, deletes, _ := gw.counts(); deletes != 1 {
-		t.Errorf("deleted %d times, want once", deletes)
+	// The fresh add's delete, and then the other key's, as on every install
+	// of an inference rule.
+	if _, deletes, _ := gw.counts(); deletes != deletesBefore+2 {
+		t.Errorf("deleted %d times, want the rule once and its other key once", deletes-deletesBefore)
 	}
 }
 
@@ -243,7 +257,8 @@ func TestReadBackLeavesADifferenceThatSurvivesAFreshAdd(t *testing.T) {
 	if err := m.installLB(gw.client(t), lb, false); err != nil {
 		t.Fatalf("installLB = %v, want the rule left as installed", err)
 	}
-	if posts, deletes, _ := gw.counts(); posts != 2 || deletes != 1 {
+	// The second DELETE names the rule under its other key (hostless_rule.go).
+	if posts, deletes, _ := gw.counts(); posts != 2 || deletes != 2 {
 		t.Errorf("posts %d, deletes %d; want one fresh add and no more", posts, deletes)
 	}
 }

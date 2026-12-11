@@ -1774,19 +1774,31 @@ func (m *Manager) deleteLB(client *api.LoxiClient, lbModel api.LoadBalancerModel
 
 	klog.Infof("loxilb-lb(%s): delete lb %v", client.Host, lbModel)
 
-	var err error
 	if m.networkConfig.AppendEPs {
 		lbModel.Service.Oper = api.LBOPDetach
-		err = client.LoadBalancer().Create(ctx, &lbModel)
-	} else {
-		err = client.LoadBalancer().Delete(ctx, &lbModel)
-	}
-	if api.IsNotFound(err) {
-		klog.V(2).Infof("loxilb-lb(%s): lb %v already absent", client.Host, lbModel)
-		return nil
+		err := client.LoadBalancer().Create(ctx, &lbModel)
+		if api.IsNotFound(err) {
+			klog.V(2).Infof("loxilb-lb(%s): lb %v already absent", client.Host, lbModel)
+			return nil
+		}
+		return err
 	}
 
-	return err
+	// An inference rule goes under each key this peer may hold it by
+	// (hostless_rule.go); every other rule has one.
+	var rErr error
+	for _, rule := range m.rulesToDelete(client, lbModel) {
+		err := client.LoadBalancer().Delete(ctx, &rule)
+		if api.IsNotFound(err) {
+			klog.V(2).Infof("loxilb-lb(%s): lb %v already absent", client.Host, rule)
+			continue
+		}
+		if err != nil {
+			rErr = err
+		}
+	}
+
+	return rErr
 }
 
 func (m *Manager) DeleteAllLoadBalancer() {
@@ -1802,8 +1814,10 @@ func (m *Manager) DeleteAllLoadBalancer() {
 		for _, sp := range lbEntry.LbServicePairs {
 			for _, loxiClient := range m.LoxiClients.Clients {
 				for _, lb := range sp.LbModelList {
-					klog.Infof("loxilb(%s): deleteAll lb %v", loxiClient.Host, lb)
-					loxiClient.LoadBalancer().Delete(context.Background(), &lb)
+					for _, rule := range m.rulesToDelete(loxiClient, lb) {
+						klog.Infof("loxilb(%s): deleteAll lb %v", loxiClient.Host, rule)
+						loxiClient.LoadBalancer().Delete(context.Background(), &rule)
+					}
 				}
 				if sp.InRange {
 					ipPool.ReturnIPAddr(sp.ExternalIP, sp.IdentIPAM)
@@ -1821,6 +1835,9 @@ func (m *Manager) DeleteAllLoadBalancer() {
 
 func (m *Manager) installLB(c *api.LoxiClient, lb api.LoadBalancerModel, prefLocal bool) error {
 	var err error
+	// otherKey - for an inference rule, the rule under the key this peer is
+	// not given it by, to remove once the rule is in.
+	var otherKey *api.LoadBalancerModel
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second*5)
 	defer cancel()
 	Model := lb
@@ -1893,6 +1910,11 @@ func (m *Manager) installLB(c *api.LoxiClient, lb api.LoadBalancerModel, prefLoc
 			klog.Errorf("failed to create load-balancer(%s) :%v", c.Url, err)
 			return err
 		}
+		// An inference rule goes under the key this peer serves it by, which
+		// its id is of (hostless_rule.go).
+		if m.hasTwoKeys(&model.Service) {
+			otherKey = keyInferenceRule(c, model)
+		}
 		// Known by a stable id, so it can be read back below. Set on this
 		// peer's copy only: plain peers never see it.
 		model.Service.ID = api.RuleID(&model.Service)
@@ -1923,6 +1945,14 @@ func (m *Manager) installLB(c *api.LoxiClient, lb api.LoadBalancerModel, prefLoc
 	// clusters, and putting it right means deleting it.
 	if err == nil && c.IsInferenceGateway() && (m.networkConfig == nil || !m.networkConfig.AppendEPs) {
 		err = m.readBack(c, model)
+	}
+
+	// The rule is in; the same rule under its other key must not stay beside
+	// it. After a 409 as well: an earlier attempt may have failed just here.
+	if err == nil && otherKey != nil {
+		if err = removeOtherKey(c, otherKey); err != nil {
+			klog.Errorf("failed to create load-balancer(%s) :%v", c.Url, err)
+		}
 	}
 
 	if err == nil {
@@ -2703,7 +2733,13 @@ func (m *Manager) makeLoxiLoadBalancerModel(lbArgs *LbArgs, svc *corev1.Service,
 		return api.LoadBalancerModel{}, err
 	}
 
-	host, pathPrefix, pathMatchMode := inferenceRoutingKey(lbArgs.externalIP, lbArgs.aiArgs, lbArgs.sel)
+	var host string
+	pathPrefix, pathMatchMode := inferenceRoutingKey(lbArgs.aiArgs, lbArgs.sel)
+	if pathPrefix != "" && m.appendsEndpoints() {
+		// Shared with other clusters, which hold the rule under this key
+		// (hostless_rule.go).
+		host = lbArgs.externalIP
+	}
 	var security int32
 	var backendProtocol api.BackendProtocolType
 	if r := lbArgs.route; r != nil {

@@ -49,6 +49,19 @@ ask() {
     -H 'Content-Type: application/json' \
     -d "{\"model\":\"$1\",\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}]}" 2>/dev/null
 }
+# ask_as <host> <model> - the same request carrying another Host, as a client
+# that reached the VIP by a name, through NAT or behind a proxy would send it.
+ask_as() {
+  curl -s --max-time 8 -X POST "http://$VIP:$GW_PORT/v1/chat/completions" \
+    -H "Host: $1" -H 'Content-Type: application/json' \
+    -d "{\"model\":\"$2\",\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}]}" 2>/dev/null
+}
+# An inference rule has no host where the gateway finds such a rule for any
+# Host, which the gateways that list wildcard_host do. The others are sent it
+# under the VIP, and serve only a Host that is the VIP.
+hostless_ready() {
+  curl -s --max-time 5 "http://$IGW_ADDR:11111/netlox/v1/version" | jq -e '.features // [] | index("wildcard_host")' >/dev/null
+}
 # The Endpoint Picker checks need a gateway that applies the EPP fields and
 # the stand-in picker config.sh deploys when EPP_SRC is given.
 epp_ready() {
@@ -99,10 +112,16 @@ else
   EPS=$(jq -r '[.endpoints[]?.endpointIP] | sort | join(",")' <<<"$RULE")
   PODS=$(kubectl -n llm get pods -l app=vllm-qwen3 -o json | jq -r '[.items[].status.podIP] | sort | join(",")')
   check "endpoints are the pool's pods" "$EPS" "$PODS"
-  # The proxy looks a pool up by host + path prefix + match mode. Leaving them
-  # empty still produces a rule that reads back correctly and answers every
-  # request with model_unavailable.
-  check "routing key host"       "$(jq -r '.serviceArguments.host' <<<"$RULE")"            "$VIP"
+  # The proxy looks a pool up by host + path prefix + match mode. Leaving the
+  # path and the mode empty still produces a rule that reads back correctly
+  # and answers every request with model_unavailable. The host is left out, so
+  # that the rule takes every Host (8a) - but for a gateway that would then
+  # match it against none.
+  if hostless_ready; then
+    check "routing key has no host" "$(jq -r '.serviceArguments.host // ""' <<<"$RULE")" ""
+  else
+    check "routing key host is the VIP on a gateway without wildcard_host" "$(jq -r '.serviceArguments.host // ""' <<<"$RULE")" "$VIP"
+  fi
   check "routing key path"       "$(jq -r '.serviceArguments.path_prefix' <<<"$RULE")"     "/"
   check "routing key match mode" "$(jq -r '.serviceArguments.path_match_mode' <<<"$RULE")" "prefix"
   check "no picker on a pool that names none" "$(jq -r '.serviceArguments.eppEndpoint // ""' <<<"$RULE")" ""
@@ -437,7 +456,8 @@ fi
 # The Service going is only half of it. loxilb keys a rule by its host and
 # path as well as the L4 tuple, so a delete addressed by the tuple alone is
 # answered 404 no-rule: the rule stays, still bound, and kube-loxilb retries
-# it forever. This pool names no model, so it is the plain /hosturl/ case.
+# it forever. This pool names no model, so it is the plain /hosturl/ case -
+# /hosturl/any with the path, for a rule without a host.
 if poll 60 bash -c "! curl -s --max-time 5 http://$IGW_ADDR:11111/netlox/v1/config/loadbalancer/all |
                       jq -e '.lbAttr[]? | select(.serviceArguments.name|startswith(\"llm_epp-required-inference\"))' >/dev/null"; then
   ok "its loxilb rule went with it"
@@ -473,6 +493,33 @@ else
   ok "an unknown model is refused"
 fi
 
+echo "=== 8a. the rule serves whatever Host the request carries ==="
+# A client reaches the listener by a DNS name, through NAT or behind another
+# proxy as well as by its address, and the Host it sends is then not the VIP.
+# A rule that named the VIP as its host answered all of those 503 no_route.
+if hostless_ready; then
+  for host in "llm.example.test" "llm.example.test:$GW_PORT" "$VIP"; do
+    ANSWER=$(ask_as "$host" qwen3-32b)
+    if grep -qw "${ANSWER:-__none__}" <<<"$PODS"; then
+      ok "Host $host served (by $ANSWER)"
+    else
+      bad "Host $host served" "gateway answered '${ANSWER:-<empty>}'"
+    fi
+  done
+  # The model still selects: no host on the rule does not make it a catch-all.
+  OTHER=$(ask_as "llm.example.test" not-this-one)
+  if grep -qw "${OTHER:-__none__}" <<<"$PODS"; then
+    bad "an unknown model is refused under another Host" "served by $OTHER"
+  else
+    ok "an unknown model is refused under another Host"
+  fi
+else
+  echo "  [SKIPPED] needs a gateway listing \"wildcard_host\" in /version features;"
+  echo "            this one is sent the rule under the VIP and serves that Host alone"
+  ANSWER=$(ask_as "$VIP" qwen3-32b)
+  if grep -qw "${ANSWER:-__none__}" <<<"$PODS"; then ok "Host $VIP served (by $ANSWER)"; else bad "Host $VIP served" "gateway answered '${ANSWER:-<empty>}'"; fi
+fi
+
 echo "=== 9. removing the pool's route removes the rule carrying traffic ==="
 # The model_name case, and the worst one: model_name is part of loxilb's rule
 # key too, and has to ride along on the delete as a query param. Get it wrong
@@ -485,7 +532,8 @@ else
   bad "service removed with its route" "still present after 90s"
 fi
 # The Gateway's own ingress Service takes the listener back once no pool
-# claims it, so its rule is left out: what must not be left is the pool's.
+# claims it, so its rule is left out: what must not be left is the pool's,
+# under whichever key - with its host or without - a gateway held it.
 if poll 60 bash -c "[ \"\$(curl -s --max-time 5 http://$IGW_ADDR:11111/netlox/v1/config/loadbalancer/all |
                           jq '[.lbAttr[]? | select(.serviceArguments.externalIP==\"$VIP\" and .serviceArguments.port==$GW_PORT)
                                | select(.serviceArguments.name|startswith(\"llm_inference-gw-ingress-service\")|not)] | length')\" = 0 ]"; then

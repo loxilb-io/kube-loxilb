@@ -103,6 +103,62 @@ func TestDeleteUsesHostURLFormWithHost(t *testing.T) {
 	}
 }
 
+// A rule can be keyed by a path and no host: a route without hostnames served
+// on a Gateway listener, or an inference rule that takes every Host. The
+// path-less form cannot name the path, so the gateway looks up a key that was
+// never inserted, answers 404 no-rule, and keeps the rule. The /hosturl/ form
+// names it, with "any" standing for no host.
+func TestDeleteUsesAnyHostForAPathWithoutHost(t *testing.T) {
+	rec := &deleteRecorder{}
+	srv := rec.server(t)
+	defer srv.Close()
+
+	lb := inferenceRule()
+	lb.Service.Host = ""
+	lb.Service.ModelName = ""
+
+	if err := newTestLoxiClient(t, srv).LoadBalancer().Delete(context.Background(), lb); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+
+	want := "/netlox/v1/config/loadbalancer/hosturl/any/externalipaddress/12.12.12.100/port/8080/protocol/tcp"
+	if rec.path != want {
+		t.Errorf("path = %q, want %q", rec.path, want)
+	}
+	if rec.query["path_prefix"] != "/" || rec.query["path_match_mode"] != "prefix" {
+		t.Errorf("query = %v, want path_prefix=/ path_match_mode=prefix", rec.query)
+	}
+	if _, ok := rec.query["model_name"]; ok {
+		t.Errorf("model_name must not be sent when the rule names no model: %v", rec.query)
+	}
+	if lb.Service.Host != "" {
+		t.Errorf("Delete left host %q on the caller's rule, want it untouched", lb.Service.Host)
+	}
+}
+
+// The model is part of such a rule's key as well: without it the gateway
+// answers 404 for a rule that names one.
+func TestDeleteSendsModelNameWithoutHost(t *testing.T) {
+	rec := &deleteRecorder{}
+	srv := rec.server(t)
+	defer srv.Close()
+
+	lb := inferenceRule()
+	lb.Service.Host = ""
+
+	if err := newTestLoxiClient(t, srv).LoadBalancer().Delete(context.Background(), lb); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+
+	want := "/netlox/v1/config/loadbalancer/hosturl/any/externalipaddress/12.12.12.100/port/8080/protocol/tcp"
+	if rec.path != want {
+		t.Errorf("path = %q, want %q", rec.path, want)
+	}
+	if rec.query["model_name"] != "qwen3-32b" {
+		t.Errorf("query = %v, want model_name=qwen3-32b", rec.query)
+	}
+}
+
 // model_name is part of the key too. It rides on the same URL as a query
 // param, which is what tells two rules sharing a VIP and port apart.
 func TestDeleteSendsModelName(t *testing.T) {

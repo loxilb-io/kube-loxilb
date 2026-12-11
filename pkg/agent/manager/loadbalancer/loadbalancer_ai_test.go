@@ -63,8 +63,8 @@ type fakeLoxiLB struct {
 	createAnswers []fakeAnswer
 
 	// rules holds what a successful POST stored, by its serviceArguments.id,
-	// for GET /config/loadbalancer/id/{id}; DELETE removes the rules on its
-	// address, port and protocol. Tests can seed it with what a peer kept.
+	// for GET /config/loadbalancer/id/{id}; DELETE removes the rules whose
+	// key it names (dropRules). Tests can seed it with what a peer kept.
 	rules map[string]map[string]any
 	// dropFields are left out when a rule is stored, as a gateway build that
 	// does not know them would.
@@ -81,6 +81,16 @@ type fakeLoxiLB struct {
 
 	mu     sync.Mutex
 	bodies []string
+	// calls - the load-balancer POSTs and DELETEs received, in order.
+	calls []fakeCall
+}
+
+// fakeCall - one load-balancer request a fake received: its method, and for
+// a DELETE the URL that names the rule.
+type fakeCall struct {
+	method string
+	path   string
+	query  url.Values
 }
 
 type fakeAnswer struct {
@@ -112,22 +122,43 @@ func (f *fakeLoxiLB) storeRule(body []byte) {
 	f.rules[id] = model.Service
 }
 
-// dropRules - remove the stored rules a DELETE names by address, port and
-// protocol, and by model: one that names none matches only rules naming none.
+// dropRules - remove the stored rules a DELETE names, by everything the
+// gateway keys a rule by: address, port and protocol, and the host, path
+// prefix, match mode and model. A delete that leaves one of the last four out
+// matches only the rules without it. The form without /hosturl/ names no host
+// and no path; in the /hosturl/ form "any" stands for no host.
 func (f *fakeLoxiLB) dropRules(u *url.URL) {
 	parts := strings.Split(u.Path, "/")
 	key := map[string]string{}
 	for i := 0; i+1 < len(parts); i++ {
 		switch parts[i] {
-		case "externalipaddress", "port", "protocol":
+		case "hosturl", "externalipaddress", "port", "protocol":
 			key[parts[i]] = parts[i+1]
 		}
 	}
+	host := key["hosturl"]
+	if host == "any" {
+		host = ""
+	}
+	query := u.Query()
+	field := func(rule map[string]any, name string) string {
+		s, _ := rule[name].(string)
+		return s
+	}
+	// The gateway keys a rule sent no match mode, or "disabled", alike.
+	matchMode := func(mode string) string {
+		if mode == "disabled" {
+			return ""
+		}
+		return mode
+	}
 	for id, rule := range f.rules {
-		model, _ := rule["model_name"].(string)
 		if fmt.Sprint(rule["externalIP"]) == key["externalipaddress"] &&
 			fmt.Sprint(rule["port"]) == key["port"] && fmt.Sprint(rule["protocol"]) == key["protocol"] &&
-			model == u.Query().Get("model_name") {
+			strings.EqualFold(field(rule, "host"), host) &&
+			field(rule, "path_prefix") == query.Get("path_prefix") &&
+			matchMode(field(rule, "path_match_mode")) == matchMode(query.Get("path_match_mode")) &&
+			field(rule, "model_name") == query.Get("model_name") {
 			delete(f.rules, id)
 		}
 	}
@@ -184,6 +215,7 @@ func newFakeLoxiLB(t *testing.T, product string) *fakeLoxiLB {
 		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/netlox/v1/config/loadbalancer/"):
 			f.mu.Lock()
 			f.deletes++
+			f.calls = append(f.calls, fakeCall{method: r.Method, path: r.URL.Path, query: r.URL.Query()})
 			status, result := f.deleteStatus, f.deleteResult
 			if status == 0 {
 				f.dropRules(r.URL)
@@ -233,6 +265,7 @@ func newFakeLoxiLB(t *testing.T, product string) *fakeLoxiLB {
 			}
 			f.mu.Lock()
 			f.bodies = append(f.bodies, string(body))
+			f.calls = append(f.calls, fakeCall{method: r.Method, path: r.URL.Path})
 			answer := fakeAnswer{status: f.createStatus, result: f.createResult}
 			if len(f.createAnswers) > 0 {
 				answer, f.createAnswers = f.createAnswers[0], f.createAnswers[1:]
@@ -786,6 +819,8 @@ func TestReportGPUDisarmedBlipDoesNotFabricateTransition(t *testing.T) {
 }
 
 // rejectingLoxiLB answers the load-balancer POST with a loxilb-shaped error.
+// It holds no rule: a DELETE is answered as the gateway answers one that
+// names no rule.
 func rejectingLoxiLB(t *testing.T, status int, reason string) *httptest.Server {
 	t.Helper()
 
@@ -800,6 +835,11 @@ func rejectingLoxiLB(t *testing.T, status int, reason string) *httptest.Server {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodDelete {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = fmt.Fprint(w, `{"result":"no-rule error"}`)
+			return
+		}
 		w.WriteHeader(status)
 		_, _ = fmt.Fprintf(w, `{"result":%q}`, reason)
 	}))
