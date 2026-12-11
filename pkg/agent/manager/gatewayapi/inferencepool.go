@@ -986,41 +986,6 @@ func (m *InferencePoolManager) findGatewayForRoute(ctx context.Context, route *v
 	return m.sigsClient.GatewayV1().Gateways(namespace).Get(ctx, string(parentRef.Name), metav1.GetOptions{})
 }
 
-// findListenerForRoute - the listener a parentRef attaches to.
-//
-// sectionName is the explicit form, but it is optional and most Inference
-// Extension examples leave it out, so port and then protocol are used as
-// fallbacks. Returning nil for an unset sectionName - which is what the older
-// route managers do - would make those examples silently produce nothing.
-func findListenerForRoute(gateway *v1.Gateway, parentRef v1.ParentReference) *v1.Listener {
-	if parentRef.SectionName != nil {
-		for i := range gateway.Spec.Listeners {
-			if gateway.Spec.Listeners[i].Name == *parentRef.SectionName {
-				return &gateway.Spec.Listeners[i]
-			}
-		}
-		return nil
-	}
-
-	if parentRef.Port != nil {
-		for i := range gateway.Spec.Listeners {
-			if gateway.Spec.Listeners[i].Port == *parentRef.Port {
-				return &gateway.Spec.Listeners[i]
-			}
-		}
-		return nil
-	}
-
-	for i := range gateway.Spec.Listeners {
-		protocol := gateway.Spec.Listeners[i].Protocol
-		if protocol == v1.HTTPProtocolType || protocol == v1.HTTPSProtocolType {
-			return &gateway.Spec.Listeners[i]
-		}
-	}
-
-	return nil
-}
-
 // buildServices - the Services that express this pool on each of its targets.
 func (m *InferencePoolManager) buildServices(pool *infv1.InferencePool, targets []poolTarget, picker pickerResolution) ([]*corev1.Service, error) {
 	if len(pool.Spec.TargetPorts) == 0 {

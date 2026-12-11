@@ -238,16 +238,21 @@ func TestServiceNameFor(t *testing.T) {
 	}
 }
 
-func TestFindListenerForRoute(t *testing.T) {
+// The listener a pool is served on follows its route's parentRef, as the
+// route attaches, and is an HTTP one.
+func TestPoolListenerFollowsTheParentRef(t *testing.T) {
 	gateway := &v1.Gateway{
+		ObjectMeta: metav1.ObjectMeta{Name: "inference-gw", Namespace: "llm"},
 		Spec: v1.GatewaySpec{Listeners: []v1.Listener{
 			{Name: "tcp", Port: 5000, Protocol: v1.TCPProtocolType},
-			{Name: "http", Port: 80, Protocol: v1.HTTPProtocolType},
 			{Name: "https", Port: 443, Protocol: v1.HTTPSProtocolType},
+			{Name: "http", Port: 80, Protocol: v1.HTTPProtocolType},
+			{Name: "http-alt", Port: 8080, Protocol: v1.HTTPProtocolType},
 		}},
 	}
 
-	sectionName := v1.SectionName("https")
+	sectionName := v1.SectionName("http-alt")
+	https := v1.SectionName("https")
 	port := v1.PortNumber(80)
 	missing := v1.SectionName("nope")
 
@@ -256,7 +261,7 @@ func TestFindListenerForRoute(t *testing.T) {
 		parentRef v1.ParentReference
 		want      string
 	}{
-		{name: "by sectionName", parentRef: v1.ParentReference{SectionName: &sectionName}, want: "https"},
+		{name: "by sectionName", parentRef: v1.ParentReference{SectionName: &sectionName}, want: "http-alt"},
 		{name: "by port", parentRef: v1.ParentReference{Port: &port}, want: "http"},
 		{
 			// The extension's own examples leave sectionName out; returning
@@ -266,14 +271,19 @@ func TestFindListenerForRoute(t *testing.T) {
 			want:      "http",
 		},
 		{name: "unknown sectionName matches nothing", parentRef: v1.ParentReference{SectionName: &missing}, want: ""},
+		{name: "an HTTPS listener is not one a pool is served on", parentRef: v1.ParentReference{SectionName: &https}, want: ""},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := findListenerForRoute(gateway, tt.parentRef)
+			tt.parentRef.Name = "inference-gw"
+			got, why := poolListener(gateway, poolRoute("llm", "llm-route", "vllm-qwen3", tt.parentRef), tt.parentRef, nil)
 			if tt.want == "" {
 				if got != nil {
 					t.Fatalf("got listener %q, want none", got.Name)
+				}
+				if why == "" {
+					t.Error("no listener, and no reason given")
 				}
 				return
 			}
@@ -402,7 +412,8 @@ func TestCrossNamespacePoolReferenceClaimsNoListener(t *testing.T) {
 		},
 	}
 
-	gm := &GatewayManager{httpRouteLister: sigsv1lister.NewHTTPRouteLister(newIndexer(crossNamespaceRoute()))}
+	gm := &GatewayManager{httpRouteLister: sigsv1lister.NewHTTPRouteLister(newIndexer(crossNamespaceRoute())),
+		servesInferencePools: true}
 	if claimed := gm.listenersClaimedByInferencePools(gateway); len(claimed) != 0 {
 		t.Errorf("a route in another namespace claimed listeners %v", claimed)
 	}

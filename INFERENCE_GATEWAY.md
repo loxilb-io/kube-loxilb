@@ -264,13 +264,35 @@ it left in place. A rule that named a host - it used to be the external IP - ans
   listeners the route attaches to. They are not on the rule: once the pool has a listener, it
   serves every `Host` on that listener's port, not only the route's hostnames.
 
-**The pool takes the listener.** A Gateway with HTTP/HTTPS listeners normally also gets a
-`<gateway>-ingress-service` pointing at the loxilb-ingress pods. A listener that an InferencePool
-is attached to is left out of that Service - both would otherwise claim the same address and port,
-and which rule the data plane binds would be a race. When a Gateway is applied together with its
-routes, the ingress service can hold the port for a moment before the route is seen; the pool's
-Service then waits, with an `ExternalIPUnavailable` event naming the holder, and gets the port once
-the ingress service lets it go.
+**The pool takes the listener's port.** A Gateway with HTTP/HTTPS listeners normally also gets a
+`<gateway>-ingress-service` pointing at the loxilb-ingress pods. The port of a listener that an
+InferencePool is served on is left out of that Service - both would otherwise claim the same address
+and port, and which rule the data plane binds would be a race. When a Gateway is applied together
+with its routes, the ingress service can hold the port for a moment before the route is seen; the
+pool's Service then waits, with an `ExternalIPUnavailable` event naming the holder, and gets the port
+once the ingress service lets it go.
+
+- **Which listener.** One the pool's route attaches to, as the Gateway API has a route attach: the
+  parentRef's `sectionName` and `port` select it when set, it takes routes from the route's namespace
+  (`allowedRoutes`), and it shares a hostname with the route. Of several, the pool is served on the
+  first HTTP one in the Gateway's order. A route no listener takes gets its pool no Service and takes
+  no port; the pool reports `Accepted=False` / `HTTPRouteNotAccepted` with the listener's reason.
+- **HTTP listeners only.** A pool's rule does not terminate TLS, so a pool is not served on an HTTPS
+  listener: it gets no Service there, and the port stays with the ingress service, with every other
+  HTTPS listener on it. The pool reports `Accepted=False` / `HTTPRouteNotAccepted` naming the
+  listener. The route reports `Accepted=False` / `UnsupportedValue` - or, when it has a Service
+  backend that is still served there, `Accepted=True` with a message saying its InferencePool
+  backendRefs are not. A route that attaches to an HTTP listener as well has its pool served on that
+  one.
+- **The port goes whole.** The ingress service has one port for every listener on it, so all of them
+  go with the pool's, and a port a pool is on is not served directly either. Give a pool a port of
+  its own. An HTTPRoute with a Service backend on that port - on the pool's listener or on another -
+  is not served there, and says so: `Accepted=False` / `UnsupportedValue`, with a message such as
+  `port 80 is served by an InferencePool (HTTPRoute llm/llm-route on listener models)`. A route that
+  sends to a pool and to a Service on one listener keeps the pool: it is accepted, and the message
+  says its Service backendRefs are not served.
+- **Only with `--inferenceExtension`.** Without it nothing serves a pool, so a route that names one
+  takes no port, and reports `ResolvedRefs=False` / `InvalidKind`.
 
 **CRDs.** Install the Inference Extension CRDs separately; kube-loxilb waits for
 `inferencepools.inference.networking.k8s.io` and does nothing until it exists. Pools that omit
@@ -598,7 +620,10 @@ rule is sent to it again.
 
 On the Gateway API path the pool also carries `status.parents[].conditions` (`Accepted`,
 `ResolvedRefs`) under the Gateway that serves it. `ResolvedRefs` says whether `endpointPickerRef`
-resolved, and to which address.
+resolved, and to which address. A Gateway that a route sends the pool to and that serves it on no
+listener has `Accepted=False` / `HTTPRouteNotAccepted`, with why: the listener does not take the
+route, or is HTTPS. The HTTPRoute's own `Accepted` condition under that Gateway says the same, and
+names the pool's route when a pool has taken the port from one with a Service backend.
 
 ## See also
 

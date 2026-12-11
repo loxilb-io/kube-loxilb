@@ -71,6 +71,10 @@ type GatewayManager struct {
 	// httpRouteLister - to see which listeners an InferencePool has claimed.
 	httpRouteLister       sigslister.HTTPRouteLister
 	httpRouteListerSynced cache.InformerSynced
+	// servesInferencePools - set by SetServesInferencePools: whether the
+	// inference extension's manager serves InferencePools. A route that names
+	// one takes no listener from the ingress service when it does not.
+	servesInferencePools bool
 	// gatewayClassLister - to tell this controller's Gateways from others'.
 	gatewayClassLister       sigslister.GatewayClassLister
 	gatewayClassListerSynced cache.InformerSynced
@@ -378,6 +382,13 @@ func (gm *GatewayManager) ServeRoutesDirectly(peers DirectPeers, grants *Referen
 	gm.referenceGrants = grants
 	gm.releasePorts = release
 	grants.AddHandler(func(v1.ReferenceGrantSpec) { gm.EnqueueAll() })
+}
+
+// SetServesInferencePools - say whether InferencePools are served, by the
+// inference extension's own manager. A listener is left to a pool only then:
+// with nothing to serve the pool, the listener would be left to no one.
+func (gm *GatewayManager) SetServesInferencePools(served bool) {
+	gm.servesInferencePools = served
 }
 
 // ServeRulesWithoutEndpoints - serve a direct rule whose backend is invalid
@@ -771,16 +782,19 @@ func servicePortsEqual(existing, desired []corev1.ServicePort) bool {
 	return true
 }
 
-// listenersClaimedByInferencePools - listeners that an InferencePool-backed
-// HTTPRoute attaches to.
+// listenersClaimedByInferencePools - listeners that an InferencePool is
+// served on, through an HTTPRoute that attaches there.
 //
 // The ingress service exists to hand a listener's traffic to loxilb-ingress
 // for path routing. An InferencePool wants that same listener pointed at model
 // server pods instead. Both cannot own one address and port, so the pool wins
 // and the ingress service leaves the listener alone.
+//
+// None is claimed while InferencePools are not served: the listener would be
+// left to no one.
 func (gm *GatewayManager) listenersClaimedByInferencePools(gateway *v1.Gateway) map[v1.SectionName]bool {
 	claimed := map[v1.SectionName]bool{}
-	if gm.httpRouteLister == nil {
+	if gm.httpRouteLister == nil || !gm.servesInferencePools {
 		return claimed
 	}
 
@@ -789,34 +803,80 @@ func (gm *GatewayManager) listenersClaimedByInferencePools(gateway *v1.Gateway) 
 		klog.Errorf("gateway %s/%s: unable to list HTTPRoutes: %v", gateway.Namespace, gateway.Name, err)
 		return claimed
 	}
-	return claimedListeners(gateway, routes)
+	return claimedListeners(gateway, routes, gm.namespaceLabels())
 }
 
-// claimedListeners - the listeners of gateway an InferencePool-backed route
-// among routes attaches to.
-func claimedListeners(gateway *v1.Gateway, routes []*v1.HTTPRoute) map[v1.SectionName]bool {
+// claimedListeners - the listeners of gateway an InferencePool is served on
+// through one of routes.
+func claimedListeners(gateway *v1.Gateway, routes []*v1.HTTPRoute, nsLabels namespaceLabels) map[v1.SectionName]bool {
 	claimed := map[v1.SectionName]bool{}
+	for name := range poolClaims(gateway, routes, nsLabels) {
+		claimed[name] = true
+	}
+	return claimed
+}
+
+// poolClaims - for each listener of gateway an InferencePool is served on,
+// the route it is served through; of several, the first by namespace and
+// name.
+//
+// It is the listener the InferencePool manager makes the pool's Service for
+// (poolListener), so a route claims a listener only by attaching to it, as
+// Gateway API has a route attach. A route the listener does not take - from
+// a namespace it does not allow, or with none of its hostnames - gives the
+// pool no Service; taking the port from the ingress service for it left the
+// port with no rule at all, whoever wrote the route.
+func poolClaims(gateway *v1.Gateway, routes []*v1.HTTPRoute, nsLabels namespaceLabels) map[v1.SectionName]types.NamespacedName {
+	claims := map[v1.SectionName]types.NamespacedName{}
 	for _, route := range routes {
 		if len(poolsReferencedBy(route)) == 0 {
 			continue
 		}
+		name := types.NamespacedName{Namespace: route.Namespace, Name: route.Name}
 
 		for _, parentRef := range route.Spec.ParentRefs {
-			namespace := route.Namespace
-			if parentRef.Namespace != nil {
-				namespace = string(*parentRef.Namespace)
-			}
-			if namespace != gateway.Namespace || string(parentRef.Name) != gateway.Name {
+			namespace, gwName, ok := gatewayOf(route.Namespace, parentRef)
+			if !ok || namespace != gateway.Namespace || gwName != gateway.Name {
 				continue
 			}
 
-			if listener := findListenerForRoute(gateway, parentRef); listener != nil {
-				claimed[listener.Name] = true
+			listener, _ := poolListener(gateway, route, parentRef, nsLabels)
+			if listener == nil {
+				continue
+			}
+			if had, ok := claims[listener.Name]; !ok || name.Namespace < had.Namespace ||
+				(name.Namespace == had.Namespace && name.Name < had.Name) {
+				claims[listener.Name] = name
 			}
 		}
 	}
 
-	return claimed
+	return claims
+}
+
+// portClaim - the listener an InferencePool is served on, and the route it
+// is served through.
+type portClaim struct {
+	listener v1.SectionName
+	route    types.NamespacedName
+}
+
+// claimedPorts - the ports of gateway that claims take from its ingress
+// service, each with the first listener on it, in the Gateway's order, a
+// pool is served on. A port leaves the ingress service whole, with every
+// listener on it (ingressServicePorts).
+func claimedPorts(gateway *v1.Gateway, claims map[v1.SectionName]types.NamespacedName) map[v1.PortNumber]portClaim {
+	ports := map[v1.PortNumber]portClaim{}
+	for _, l := range gateway.Spec.Listeners {
+		route, ok := claims[l.Name]
+		if !ok {
+			continue
+		}
+		if _, had := ports[l.Port]; !had {
+			ports[l.Port] = portClaim{listener: l.Name, route: route}
+		}
+	}
+	return ports
 }
 
 func (gm *GatewayManager) deleteIngressLbService(ctx context.Context, gwNs, gwName string) error {

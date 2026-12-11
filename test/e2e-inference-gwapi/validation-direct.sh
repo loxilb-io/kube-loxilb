@@ -1303,6 +1303,33 @@ else
   note "the backend gets no X-Forwarded-For: the gateway adds it only where an L7 policy is attached"
 fi
 
+# A pool on the inference listener (fixtures/runai-pool.yaml). A pool's rule
+# terminates no TLS, so it is not served on an HTTPS listener: the pool and
+# its route say so, and the port stays with the ingress service, with every
+# host on it. Such a route used to take the port, and the ingress service
+# went with it.
+kubectl apply -f "$HERE/fixtures/runai-pool.yaml" >/dev/null
+rai_pool_cond() { # -> status/reason/message of the pool's Accepted condition under the Gateway
+  kubectl -n runai-proj1 get inferencepool nim-pool -o json |
+    jq -r '.status.parents[]? | select(.parentRef.name=="runai-gw") | .conditions[]?
+           | select(.type=="Accepted") | "\(.status)/\(.reason)/\(.message)"' | head -1
+}
+rai_pool_refused() { [[ "$(rai_cond runai-proj1 nim-pool Accepted)" == False/* && "$(rai_pool_cond)" == False/* ]]; }
+poll 60 rai_pool_refused
+RAI_POOL_ROUTE=$(rai_cond runai-proj1 nim-pool Accepted)
+[[ "$RAI_POOL_ROUTE" == False/UnsupportedValue/*'listener https-inference does not serve the route: it is HTTPS'* ]] &&
+  ok "a pool's route on an HTTPS listener is not accepted, and says why" ||
+  bad "a pool's route on an HTTPS listener is not accepted, and says why" "$RAI_POOL_ROUTE"
+RAI_POOL=$(rai_pool_cond)
+[[ "$RAI_POOL" == False/HTTPRouteNotAccepted/*'listener https-inference is HTTPS'* ]] &&
+  ok "the pool is not accepted under the Gateway, and names the listener" ||
+  bad "the pool is not accepted under the Gateway, and names the listener" "$RAI_POOL"
+check "no Service is made for the pool" "$(kubectl -n runai-proj1 get svc -l loxilb.io/inference-pool=nim-pool -o name)" ""
+check "the ingress service keeps the port" \
+  "$(kubectl -n runai get svc runai-gw-ingress-service -o jsonpath='{.spec.ports[*].port}')" "$RAI_PORT"
+check "every host on the port answers as before" "$(rai_served && echo yes)" "yes"
+kubectl delete -f "$HERE/fixtures/runai-pool.yaml" --wait=false >/dev/null 2>&1
+
 kubectl delete -f "$HERE/fixtures/runai.yaml" --wait=false >/dev/null 2>&1
 rai_gone() { [[ -z "$(kubectl get ingress -A -o json | jq -r '.items[] | select(.metadata.annotations["parent-gateway"] == "runai-gw") | .metadata.name')" ]]; }
 poll 60 rai_gone

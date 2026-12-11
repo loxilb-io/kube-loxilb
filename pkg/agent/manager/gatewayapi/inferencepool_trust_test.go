@@ -95,8 +95,8 @@ func TestPoolIsNotServedOnAnotherControllersGateway(t *testing.T) {
 	}
 }
 
-// With no sectionName or port, a pool is served on the first HTTP or HTTPS
-// listener its route attaches to - not on the first HTTP one, which may not
+// With no sectionName or port, a pool is served on the first HTTP listener
+// its route attaches to - not on the Gateway's first HTTP one, which may not
 // take the route.
 func TestPoolIsServedOnTheFirstListenerThatTakesItsRoute(t *testing.T) {
 	m := reconcileManager(testPool(nil))
