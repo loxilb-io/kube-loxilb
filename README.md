@@ -397,6 +397,27 @@ with filters is served without them: its response headers are not set, its path 
 that only redirects has no backend, and is not served. The route stays accepted, and its status says
 what is left out and which filters are not applied.
 
+An HTTPRoute's `loxilb.io/mtls-frontend-*` annotations go to its Ingress in the route's own namespace,
+and loxilb-ingress asks for client certificates as they say. It does so for its HTTPS port as a whole:
+the port takes the setting - the mode, the client CA and the CN check - of the oldest Ingress with HTTPS
+paths, and having none of the annotations is a setting too. The HTTPS paths of an Ingress that asks for
+another are left out. So a route whose setting differs from that of the oldest route on an HTTPS
+listener of any Gateway is not served on its HTTPS listeners until the two agree: routes that need
+different settings cannot share the loxilb-ingress pods. Such a route stays accepted. With a
+loxilb-ingress built on 2026-12-11 or later, each pod writes why on the route's Ingress, under
+`loxilb.io/client-cert-conflict.<pod name>`, and the route's status passes it on:
+
+```
+Accepted; listener https: loxilb-ingress does not install its HTTPS paths: port 443 follows the client
+certificate setting of HTTPRoute apps/shop, and this route asks for a different mode
+```
+
+Port 443 is loxilb-ingress's own, whatever the listener's port. The route named is the one the oldest
+Ingress was made for, or that Ingress itself when no route of this controller's has it. What a pod
+wrote is read while the pod is there and for the Ingress as it is: after the route changes, the status
+says so again once the pods have looked at its new Ingress. With an earlier loxilb-ingress, the Ingress
+has a `ClientCertConflict` event and the route's status does not say it.
+
 ### Inference Extension (InferencePool)
 
 Start with `--inferenceExtension` (which needs `--gatewayAPI`) to serve
