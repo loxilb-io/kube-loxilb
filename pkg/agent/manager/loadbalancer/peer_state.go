@@ -149,6 +149,10 @@ func (m *Manager) retryPeers(cacheKey string) bool {
 				}
 			}
 
+			// A rule that waits for another Service's is sent as soon as
+			// that Service has had its sync (rule_holder.go).
+			m.waitForHolders(cacheKey, holdersOf(err))
+
 			next := peerStateOf(err)
 			sp.peers[c.Host] = next
 			m.reportPeerChange(cacheKey, c, sp, prev, known, next)
