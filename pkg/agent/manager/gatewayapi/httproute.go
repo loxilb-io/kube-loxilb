@@ -148,16 +148,19 @@ func NewHTTPRouteManager(
 			AddFunc: func(cur interface{}) {
 				manager.enqueueObject(cur)
 				manager.enqueueCompetitors(routeOf(cur))
+				manager.enqueuePoolNeighbours(routeOf(cur))
 			},
 			UpdateFunc: func(old, cur interface{}) {
 				manager.enqueueObject(cur)
 				if o, c := routeOf(old), routeOf(cur); o != nil && c != nil && o.Generation != c.Generation {
 					manager.enqueueCompetitors(o, c)
+					manager.enqueuePoolNeighbours(o, c)
 				}
 			},
 			DeleteFunc: func(old interface{}) {
 				manager.enqueueObject(old)
 				manager.enqueueCompetitors(routeOf(old))
+				manager.enqueuePoolNeighbours(routeOf(old))
 			},
 		},
 	)
@@ -328,14 +331,24 @@ func (h *HTTPRouteManager) directOutcome(gw *v1.Gateway, port v1.PortNumber, rou
 // claimedListenersOf - the listeners of gw an InferencePool is served on, as
 // the Gateway manager reads them (listenersClaimedByInferencePools).
 func (h *HTTPRouteManager) claimedListenersOf(gw *v1.Gateway) map[v1.SectionName]bool {
+	claimed := map[v1.SectionName]bool{}
+	for name := range h.poolClaimsOf(gw) {
+		claimed[name] = true
+	}
+	return claimed
+}
+
+// poolClaimsOf - claimedListenersOf, with the route each listener's pool is
+// served through.
+func (h *HTTPRouteManager) poolClaimsOf(gw *v1.Gateway) map[v1.SectionName]types.NamespacedName {
 	if !h.servesInferencePools {
-		return map[v1.SectionName]bool{}
+		return nil
 	}
 	routes, err := h.httpRouteLister.List(labels.Everything())
 	if err != nil {
-		return map[v1.SectionName]bool{}
+		return nil
 	}
-	return claimedListeners(gw, routes, h.namespaceLabels())
+	return poolClaims(gw, routes, h.namespaceLabels())
 }
 
 // SetServesInferencePools - say whether the InferencePool backendRefs of a
@@ -461,6 +474,35 @@ func (h *HTTPRouteManager) referenceGrantChanged(spec v1.ReferenceGrantSpec) {
 	}
 }
 
+// enqueuePoolNeighbours - queue the routes on the Gateways of each of routes
+// that names an InferencePool.
+//
+// A pool takes its listener's port from the other routes there, which their
+// status says (routeIngresses). The pool's route coming, changing or going
+// changes nothing else of theirs, so nothing else would have them handled
+// again.
+func (h *HTTPRouteManager) enqueuePoolNeighbours(routes ...*v1.HTTPRoute) {
+	if !h.servesInferencePools {
+		return
+	}
+	seen := map[types.NamespacedName]bool{}
+	for _, route := range routes {
+		if route == nil || len(poolsReferencedBy(route)) == 0 {
+			continue
+		}
+		for _, ref := range route.Spec.ParentRefs {
+			namespace, name, ok := gatewayOf(route.Namespace, ref)
+			if !ok || seen[types.NamespacedName{Namespace: namespace, Name: name}] {
+				continue
+			}
+			seen[types.NamespacedName{Namespace: namespace, Name: name}] = true
+			if gw, err := h.gatewayLister.Gateways(namespace).Get(name); err == nil {
+				h.enqueueGatewayRoutes(gw)
+			}
+		}
+	}
+}
+
 // namespaceUpdated - queue the routes of a namespace whose labels changed,
 // which a listener's namespace selector reads.
 func (h *HTTPRouteManager) namespaceUpdated(old, cur interface{}) {
@@ -478,6 +520,9 @@ func (h *HTTPRouteManager) namespaceUpdated(old, cur interface{}) {
 	for _, route := range routes {
 		h.queue.Add(HTTPRouteQueueEntry{route.Namespace, route.Name})
 	}
+	// Whether a pool's route attaches to a listener may have changed, and
+	// with it who has the listener's port.
+	h.enqueuePoolNeighbours(routes...)
 }
 
 func (h *HTTPRouteManager) Run(stopCh <-chan struct{}) {
@@ -824,6 +869,18 @@ func (h *HTTPRouteManager) routeIngresses(httpRoute *v1.HTTPRoute) ([]*netv1.Ing
 				parent.Attachment.Reason, parent.Attachment.Message)
 		}
 
+		// A port a pool is served on is neither on the ingress service nor
+		// served directly: the pool has it whole, and a Service backend of
+		// any route there is not served. own - the listener this route's own
+		// pool is served on through this parentRef.
+		taken := claimedPorts(gateway, h.poolClaimsOf(gateway))
+		var own v1.SectionName
+		if pools {
+			if l, _ := poolListener(gateway, httpRoute, parentRef, nsLabels); l != nil {
+				own = l.Name
+			}
+		}
+
 		ingressPorts := h.ingressPortsOf(gateway)
 		for _, la := range parent.Attachment.Listeners {
 			poolLeftOut := pools && la.Listener.Protocol == v1.HTTPSProtocolType
@@ -832,7 +889,21 @@ func (h *HTTPRouteManager) routeIngresses(httpRoute *v1.HTTPRoute) ([]*netv1.Ing
 				parent.Unserved = append(parent.Unserved, fmt.Sprintf("listener %s does not serve the route: %s", la.Listener.Name, poolOnHTTPS))
 				continue
 			}
+			lost := false
+			if claim, ok := taken[la.Listener.Port]; ok && services {
+				lost = true
+				why := fmt.Sprintf("port %d is served by an InferencePool (HTTPRoute %s/%s on listener %s)",
+					la.Listener.Port, claim.route.Namespace, claim.route.Name, claim.listener)
+				if la.Listener.Name == own {
+					parent.Notes = append(parent.Notes, fmt.Sprintf("listener %s: its Service backendRefs are not served: %s", la.Listener.Name, why))
+				} else {
+					parent.Unserved = append(parent.Unserved, fmt.Sprintf("listener %s does not serve the route: %s", la.Listener.Name, why))
+				}
+			}
 			if ingressPorts != nil && !ingressPorts[la.Listener.Port] {
+				if lost {
+					continue
+				}
 				// Not on the ingress service: served by direct rules, or
 				// not at all. What the direct rules leave out of the route
 				// is said in its status.
@@ -847,6 +918,12 @@ func (h *HTTPRouteManager) routeIngresses(httpRoute *v1.HTTPRoute) ([]*netv1.Ing
 				continue
 			}
 			ing, unserved, notes := h.listenerIngress(httpRoute, gateway, la, owners)
+			if lost {
+				// Said above, once for the listener. The Ingress is kept
+				// as it is: the port coming back to the ingress service
+				// finds it there, where one made anew would leave a gap.
+				unserved, notes = "", nil
+			}
 			if unserved != "" {
 				klog.Warningf("HTTPRoute %s/%s: gateway %s/%s %s",
 					httpRoute.Namespace, httpRoute.Name, gateway.Namespace, gateway.Name, unserved)
