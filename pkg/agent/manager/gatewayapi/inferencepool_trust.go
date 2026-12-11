@@ -19,6 +19,7 @@ package gatewayapi
 import (
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 
 	corev1 "k8s.io/api/core/v1"
@@ -170,15 +171,26 @@ func (m *InferencePoolManager) namespaceLabels() namespaceLabels {
 	}
 }
 
+// poolOnHTTPS - why a pool is not served on an HTTPS listener, as the end of
+// a sentence about the listener.
+const poolOnHTTPS = "it is HTTPS, and an InferencePool's rule does not terminate TLS"
+
 // poolListener - the listener a pool is served on through a parentRef of its
-// route: the first the route attaches to that is HTTP or HTTPS, in the
-// Gateway's order; nil when there is none, with why.
+// route: the first HTTP one the route attaches to, in the Gateway's order;
+// nil when there is none, with why.
 //
 // sectionName is optional in a parentRef, and most Inference Extension
-// examples leave it out: the listener is then the first on the port the
-// parentRef names, or the first of them all, that takes the route. The
+// examples leave it out: the listener is then the first HTTP one on the port
+// the parentRef names, or the first of them all, that takes the route. The
 // Gateway manager leaves that same listener out of the ingress service
 // (claimedListeners).
+//
+// An HTTPS listener is passed over. The pool's rule carries no certificate
+// and would answer the listener's port in plain HTTP, and taking the port
+// from the ingress service for it would take every other HTTPS listener on
+// that port down with it: a Gateway commonly has several on 443, told apart
+// by hostname. So the pool is not served there, the port stays with the
+// ingress service, and both the pool and the route are told (routeIngresses).
 func poolListener(gw *v1.Gateway, route *v1.HTTPRoute, ref v1.ParentReference, nsLabels namespaceLabels) (*v1.Listener, string) {
 	attachment := attachRoute(gw, ref, attachingRoute{
 		Kind:      "HTTPRoute",
@@ -188,11 +200,22 @@ func poolListener(gw *v1.Gateway, route *v1.HTTPRoute, ref v1.ParentReference, n
 	if !attachment.Accepted() {
 		return nil, attachment.Message
 	}
+	var https []string
 	for _, a := range attachment.Listeners {
-		if a.Listener.Protocol == v1.HTTPProtocolType || a.Listener.Protocol == v1.HTTPSProtocolType {
+		switch a.Listener.Protocol {
+		case v1.HTTPProtocolType:
 			return a.Listener, ""
+		case v1.HTTPSProtocolType:
+			https = append(https, string(a.Listener.Name))
 		}
 	}
-	return nil, fmt.Sprintf("HTTPRoute %s/%s attaches to no HTTP or HTTPS listener of Gateway %s/%s",
-		route.Namespace, route.Name, gw.Namespace, gw.Name)
+	switch len(https) {
+	case 0:
+		return nil, fmt.Sprintf("HTTPRoute %s/%s attaches to no HTTP listener of Gateway %s/%s",
+			route.Namespace, route.Name, gw.Namespace, gw.Name)
+	case 1:
+		return nil, fmt.Sprintf("listener %s is HTTPS: an InferencePool's rule does not terminate TLS, so the pool is not served there", https[0])
+	}
+	return nil, fmt.Sprintf("listeners %s are HTTPS: an InferencePool's rule does not terminate TLS, so the pool is not served there",
+		strings.Join(https, ", "))
 }

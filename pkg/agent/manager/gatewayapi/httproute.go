@@ -799,6 +799,12 @@ func (h *HTTPRouteManager) routeIngresses(httpRoute *v1.HTTPRoute) ([]*netv1.Ing
 	nsLabels := h.namespaceLabels()
 	owners := h.ingressPairOwners(nil)
 
+	// A pool is served on an HTTP listener only (poolListener). On an HTTPS
+	// one the route is told: it attaches by the spec, and its pools are not
+	// served there.
+	pools := h.servesInferencePools && len(poolsReferencedBy(httpRoute)) > 0
+	services := hasServiceBackend(httpRoute)
+
 	var ingresses []*netv1.Ingress
 	var parents []parentAttachment
 	seen := map[string]bool{}
@@ -820,6 +826,12 @@ func (h *HTTPRouteManager) routeIngresses(httpRoute *v1.HTTPRoute) ([]*netv1.Ing
 
 		ingressPorts := h.ingressPortsOf(gateway)
 		for _, la := range parent.Attachment.Listeners {
+			poolLeftOut := pools && la.Listener.Protocol == v1.HTTPSProtocolType
+			if poolLeftOut && !services {
+				// Nothing of the route is left for an Ingress to serve.
+				parent.Unserved = append(parent.Unserved, fmt.Sprintf("listener %s does not serve the route: %s", la.Listener.Name, poolOnHTTPS))
+				continue
+			}
 			if ingressPorts != nil && !ingressPorts[la.Listener.Port] {
 				// Not on the ingress service: served by direct rules, or
 				// not at all. What the direct rules leave out of the route
@@ -839,6 +851,9 @@ func (h *HTTPRouteManager) routeIngresses(httpRoute *v1.HTTPRoute) ([]*netv1.Ing
 				klog.Warningf("HTTPRoute %s/%s: gateway %s/%s %s",
 					httpRoute.Namespace, httpRoute.Name, gateway.Namespace, gateway.Name, unserved)
 				parent.Unserved = append(parent.Unserved, unserved)
+			} else if poolLeftOut {
+				// Its Service backends are served here, by the Ingress.
+				notes = append(notes, "its InferencePool backendRefs are not served: "+poolOnHTTPS)
 			}
 			if len(notes) > 0 {
 				parent.Notes = append(parent.Notes, fmt.Sprintf("listener %s: %s", la.Listener.Name, strings.Join(notes, "; ")))
@@ -853,6 +868,19 @@ func (h *HTTPRouteManager) routeIngresses(httpRoute *v1.HTTPRoute) ([]*netv1.Ing
 		parents = append(parents, parent)
 	}
 	return ingresses, parents, nil
+}
+
+// hasServiceBackend - whether a rule of route names a Service, the one
+// backend an Ingress serves.
+func hasServiceBackend(route *v1.HTTPRoute) bool {
+	for _, rule := range route.Spec.Rules {
+		for _, backendRef := range rule.BackendRefs {
+			if classifyBackendRef(backendRef.BackendObjectReference) == backendService {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // IngressesOn - the Ingresses the routes attached to gw's listeners on port
