@@ -1253,20 +1253,33 @@ func (h *HTTPRouteManager) ingressFor(httpRoute *v1.HTTPRoute, gateway *v1.Gatew
 // (loxilb.io/programmed.<pod name>).
 const programmedAnnotationPrefix = "loxilb.io/programmed."
 
-// withoutProgrammedMarks - annotations without the loxilb-ingress pods'
-// reports.
-func withoutProgrammedMarks(annotations map[string]string) map[string]string {
+// clientCertConflictAnnotationPrefix - the annotations under which a
+// loxilb-ingress pod notes on an Ingress why it leaves the HTTPS paths out,
+// one for each pod (loxilb.io/client-cert-conflict.<pod name>): port 443
+// follows the client certificate setting of an older Ingress, and this one
+// asks for another.
+const clientCertConflictAnnotationPrefix = "loxilb.io/client-cert-conflict."
+
+// loxilbIngressNote - whether an annotation of an Ingress is one the
+// loxilb-ingress pods write on it.
+func loxilbIngressNote(key string) bool {
+	return strings.HasPrefix(key, programmedAnnotationPrefix) || strings.HasPrefix(key, clientCertConflictAnnotationPrefix)
+}
+
+// withoutLoxilbIngressNotes - annotations without what the loxilb-ingress
+// pods write.
+func withoutLoxilbIngressNotes(annotations map[string]string) map[string]string {
 	out := maps.Clone(annotations)
-	maps.DeleteFunc(out, func(k, _ string) bool { return strings.HasPrefix(k, programmedAnnotationPrefix) })
+	maps.DeleteFunc(out, func(k, _ string) bool { return loxilbIngressNote(k) })
 	return out
 }
 
-// keepProgrammedMarks - desired, with the loxilb-ingress pods' reports
-// existing has in place of any desired has.
-func keepProgrammedMarks(desired, existing map[string]string) map[string]string {
-	out := withoutProgrammedMarks(desired)
+// keepLoxilbIngressNotes - desired, with what the loxilb-ingress pods wrote
+// on existing in place of any such annotation desired has.
+func keepLoxilbIngressNotes(desired, existing map[string]string) map[string]string {
+	out := withoutLoxilbIngressNotes(desired)
 	for k, v := range existing {
-		if strings.HasPrefix(k, programmedAnnotationPrefix) {
+		if loxilbIngressNote(k) {
 			if out == nil {
 				out = map[string]string{}
 			}
@@ -1298,12 +1311,13 @@ func (h *HTTPRouteManager) applyIngress(ctx context.Context, httpRoute *v1.HTTPR
 	}
 
 	// The loxilb-ingress pods note on the Ingress which generation of it
-	// each has installed (ingress_programmed.go). The notes are theirs: they
-	// are neither compared nor overwritten, and a pod writing one as the
-	// Ingress is updated is not a reason to fail.
+	// each has installed (ingress_programmed.go), and why one leaves its
+	// HTTPS paths out. The notes are theirs: they are neither compared nor
+	// overwritten, and a pod writing one as the Ingress is updated is not a
+	// reason to fail.
 	if equality.Semantic.DeepEqual(existing.Spec, desired.Spec) &&
 		maps.Equal(existing.Labels, desired.Labels) &&
-		maps.Equal(withoutProgrammedMarks(existing.Annotations), withoutProgrammedMarks(desired.Annotations)) {
+		maps.Equal(withoutLoxilbIngressNotes(existing.Annotations), withoutLoxilbIngressNotes(desired.Annotations)) {
 		return nil
 	}
 
@@ -1311,7 +1325,7 @@ func (h *HTTPRouteManager) applyIngress(ctx context.Context, httpRoute *v1.HTTPR
 		updated := existing.DeepCopy()
 		updated.Spec = desired.Spec
 		updated.Labels = desired.Labels
-		updated.Annotations = keepProgrammedMarks(desired.Annotations, existing.Annotations)
+		updated.Annotations = keepLoxilbIngressNotes(desired.Annotations, existing.Annotations)
 		_, err := ingresses.Update(ctx, updated, metav1.UpdateOptions{})
 		if errors.IsConflict(err) {
 			if fresh, getErr := ingresses.Get(ctx, existing.Name, metav1.GetOptions{}); getErr == nil {
