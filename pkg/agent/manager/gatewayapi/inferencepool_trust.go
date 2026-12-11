@@ -174,9 +174,11 @@ func (m *InferencePoolManager) namespaceLabels() namespaceLabels {
 // route: the first the route attaches to that is HTTP or HTTPS, in the
 // Gateway's order; nil when there is none, with why.
 //
-// It is the listener findListenerForRoute picks whenever the route attaches
-// to that one: the named one, the first on the port, or the first HTTP or
-// HTTPS one when the parentRef names neither.
+// sectionName is optional in a parentRef, and most Inference Extension
+// examples leave it out: the listener is then the first on the port the
+// parentRef names, or the first of them all, that takes the route. The
+// Gateway manager leaves that same listener out of the ingress service
+// (claimedListeners).
 func poolListener(gw *v1.Gateway, route *v1.HTTPRoute, ref v1.ParentReference, nsLabels namespaceLabels) (*v1.Listener, string) {
 	attachment := attachRoute(gw, ref, attachingRoute{
 		Kind:      "HTTPRoute",

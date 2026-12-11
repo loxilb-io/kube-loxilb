@@ -325,12 +325,17 @@ func (h *HTTPRouteManager) directOutcome(gw *v1.Gateway, port v1.PortNumber, rou
 	return served, refusals[route]
 }
 
+// claimedListenersOf - the listeners of gw an InferencePool is served on, as
+// the Gateway manager reads them (listenersClaimedByInferencePools).
 func (h *HTTPRouteManager) claimedListenersOf(gw *v1.Gateway) map[v1.SectionName]bool {
+	if !h.servesInferencePools {
+		return map[v1.SectionName]bool{}
+	}
 	routes, err := h.httpRouteLister.List(labels.Everything())
 	if err != nil {
 		return map[v1.SectionName]bool{}
 	}
-	return claimedListeners(gw, routes)
+	return claimedListeners(gw, routes, h.namespaceLabels())
 }
 
 // SetServesInferencePools - say whether the InferencePool backendRefs of a

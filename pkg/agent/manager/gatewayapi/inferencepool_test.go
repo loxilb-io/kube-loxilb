@@ -238,8 +238,11 @@ func TestServiceNameFor(t *testing.T) {
 	}
 }
 
-func TestFindListenerForRoute(t *testing.T) {
+// The listener a pool is served on follows its route's parentRef, as the
+// route attaches.
+func TestPoolListenerFollowsTheParentRef(t *testing.T) {
 	gateway := &v1.Gateway{
+		ObjectMeta: metav1.ObjectMeta{Name: "inference-gw", Namespace: "llm"},
 		Spec: v1.GatewaySpec{Listeners: []v1.Listener{
 			{Name: "tcp", Port: 5000, Protocol: v1.TCPProtocolType},
 			{Name: "http", Port: 80, Protocol: v1.HTTPProtocolType},
@@ -270,10 +273,14 @@ func TestFindListenerForRoute(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := findListenerForRoute(gateway, tt.parentRef)
+			tt.parentRef.Name = "inference-gw"
+			got, why := poolListener(gateway, poolRoute("llm", "llm-route", "vllm-qwen3", tt.parentRef), tt.parentRef, nil)
 			if tt.want == "" {
 				if got != nil {
 					t.Fatalf("got listener %q, want none", got.Name)
+				}
+				if why == "" {
+					t.Error("no listener, and no reason given")
 				}
 				return
 			}
@@ -402,7 +409,8 @@ func TestCrossNamespacePoolReferenceClaimsNoListener(t *testing.T) {
 		},
 	}
 
-	gm := &GatewayManager{httpRouteLister: sigsv1lister.NewHTTPRouteLister(newIndexer(crossNamespaceRoute()))}
+	gm := &GatewayManager{httpRouteLister: sigsv1lister.NewHTTPRouteLister(newIndexer(crossNamespaceRoute())),
+		servesInferencePools: true}
 	if claimed := gm.listenersClaimedByInferencePools(gateway); len(claimed) != 0 {
 		t.Errorf("a route in another namespace claimed listeners %v", claimed)
 	}

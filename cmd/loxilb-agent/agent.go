@@ -384,6 +384,7 @@ func run(o *Options) error {
 		httpRouteManager := gatewayapi.NewHTTPRouteManager(
 			k8sClient, sigsClient, networkConfig, informerFactory, sigsInformerFactory, referenceGrants)
 		httpRouteManager.SetServesInferencePools(o.config.EnableInferenceExtension)
+		gatewayManager.SetServesInferencePools(o.config.EnableInferenceExtension)
 
 		// HTTPRoutes on HTTP listeners served as gateway rules directly,
 		// where every peer is the gateway; the others go through the ingress
