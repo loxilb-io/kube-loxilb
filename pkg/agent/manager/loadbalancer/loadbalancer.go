@@ -1465,8 +1465,8 @@ func (m *Manager) addLoadBalancer(svc *corev1.Service) error {
 		clients := m.LoxiClients.Clients
 		errs := m.installOnPeers(clients, lbModel, m.lbCache[cacheKey].PrefLocal)
 
-		// A peer where another Service's rule holds this rule's key was not
-		// sent it (rule_holder.go). That is the rule waiting, not a failure:
+		// A peer where another Service's rule holds this rule's place was
+		// not sent it (rule_holder.go). That is the rule waiting, not a failure:
 		// the peer is pending, and this Service is queued again once the
 		// other one has had its sync.
 		if holders := holdersOf(errs...); len(holders) > 0 {
@@ -1480,7 +1480,7 @@ func (m *Manager) addLoadBalancer(svc *corev1.Service) error {
 				}
 			}
 			if began {
-				klog.Infof("service %s: its rule on %s is not sent while the rule of %s holds its key; "+
+				klog.Infof("service %s: its rule on %s is not sent while the rule of %s holds its place; "+
 					"sent once that Service has had its sync",
 					cacheKey, GenSPKey(sp.ExternalIP, sp.Port, sp.Protocol), strings.Join(holders, ", "))
 			}
@@ -1958,8 +1958,8 @@ func (m *Manager) installLB(c *api.LoxiClient, lb api.LoadBalancerModel, prefLoc
 		}
 	}
 
-	// A key another Service's rule holds on this peer is not taken from it
-	// (rule_holder.go): the rule waits.
+	// A place another Service's rule holds on this peer is not taken from
+	// it (rule_holder.go): the rule waits.
 	if err = m.heldRule(c, &model.Service); err != nil {
 		return err
 	}

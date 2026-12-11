@@ -39,10 +39,11 @@ import (
 //
 // So a rule is not sent to a peer while another Service's rule holds its key
 // there (ruleHolders), and a delete does not name a key another Service's
-// rule holds. The peer stays pending for the rule, which the Service's
-// retries send (retryPeers), and the Service is queued as soon as the holder
-// has had its sync - the one that takes its rule off - rather than after its
-// backoff (listener_wait.go).
+// rule holds. Nor is an L4 rule sent to a gateway while a pool's rule is on
+// its address and port (heldRule). The peer stays pending for the rule, which
+// the Service's retries send (retryPeers), and the Service is queued as soon
+// as the holder has had its sync - the one that takes its rule off - rather
+// than after its backoff (listener_wait.go).
 
 // ruleKey - what a peer keys a rule by.
 type ruleKey struct {
@@ -89,6 +90,24 @@ func ruleOwner(name string) string {
 // ruleHolders - the other Services, by cache key, whose rule holds key on
 // peer c, for a rule named name: installed there, or not known not to be.
 func (m *Manager) ruleHolders(c *api.LoxiClient, name string, key ruleKey) []string {
+	return m.rulesBeside(c, name, key, func(other *api.LoadBalancerService) bool {
+		return m.keyOn(c, other) == key
+	})
+}
+
+// poolRulesBeside - the other Services, by cache key, with a pool's rule on
+// peer c on the address, port and protocol of key: a fullproxy rule that is
+// not a gateway route's.
+func (m *Manager) poolRulesBeside(c *api.LoxiClient, name string, key ruleKey) []string {
+	return m.rulesBeside(c, name, key, func(other *api.LoadBalancerService) bool {
+		return other.Mode == api.LBModeFullProxy && !other.GatewayRoute
+	})
+}
+
+// rulesBeside - the other Services, by cache key, with a rule that holds picks
+// on peer c on the address, port and protocol of key, for a rule named name:
+// installed there, or not known not to be.
+func (m *Manager) rulesBeside(c *api.LoxiClient, name string, key ruleKey, holds func(*api.LoadBalancerService) bool) []string {
 	var holders []string
 	for cacheKey, entry := range m.lbCache {
 		held := false
@@ -101,7 +120,7 @@ func (m *Manager) ruleHolders(c *api.LoxiClient, name string, key ruleKey) []str
 			}
 			for i := range sp.LbModelList {
 				other := &sp.LbModelList[i].Service
-				if ruleOwner(other.Name) != ruleOwner(name) && m.keyOn(c, other) == key {
+				if ruleOwner(other.Name) != ruleOwner(name) && holds(other) {
 					held = true
 				}
 			}
@@ -115,30 +134,47 @@ func (m *Manager) ruleHolders(c *api.LoxiClient, name string, key ruleKey) []str
 }
 
 // ruleHeldError - a rule was not sent to a peer: other Services' rules hold
-// its key there.
+// its place there.
 type ruleHeldError struct {
 	peer    string
 	place   string
 	holders []string
+	// how - in what way the holders' rules hold the place.
+	how string
 }
 
 func (e *ruleHeldError) Error() string {
-	return fmt.Sprintf("loxilb-lb(%s): the rule of %s holds %s under the same key; sent once that rule is gone",
-		e.peer, strings.Join(e.holders, ", "), e.place)
+	return fmt.Sprintf("loxilb-lb(%s): the rule of %s holds %s %s; sent once that rule is gone",
+		e.peer, strings.Join(e.holders, ", "), e.place, e.how)
 }
 
 // heldRule - the error for svc's rule not sent to peer c, or nil when no
-// other Service's rule holds its key there. svc is the rule as c is sent it.
+// other Service's rule holds its place there. svc is the rule as c is sent it.
+//
+// Its place is its key, and for an L4 rule on a gateway the whole address and
+// port while a pool's rule is on them. The two have different keys there, and
+// the gateway serves the L4 rule ahead of the pool's, so both can be on it.
+// But a gateway before v0.9.9.2 that deletes a fullproxy rule deletes the
+// data path of the L4 rule on its address and port with it, and goes on
+// listing the L4 rule: a port given back by a pool - the L4 rule sent, then
+// the pool's deleted - answered nothing from then on, and nothing here saw a
+// rule missing. A gateway route's rule is not waited for: a port that goes
+// back from a Gateway's direct routes keeps their rules until the L4 rule is
+// on every peer (released_ports.go), so that wait would not end.
 func (m *Manager) heldRule(c *api.LoxiClient, svc *api.LoadBalancerService) error {
 	if m.appendsEndpoints() {
 		// The rule is shared, with other clusters and so with other Services.
 		return nil
 	}
-	holders := m.ruleHolders(c, svc.Name, keyAsNamed(c, svc))
+	key := keyAsNamed(c, svc)
+	holders, how := m.ruleHolders(c, svc.Name, key), "under the same key"
+	if len(holders) == 0 && c.IsInferenceGateway() && svc.Mode != api.LBModeFullProxy {
+		holders, how = m.poolRulesBeside(c, svc.Name, key), "as a pool's, which an L4 rule is not put beside"
+	}
 	if len(holders) == 0 {
 		return nil
 	}
-	return &ruleHeldError{peer: c.Host, holders: holders,
+	return &ruleHeldError{peer: c.Host, holders: holders, how: how,
 		place: fmt.Sprintf("%s:%d/%s", svc.ExternalIP, svc.Port, strings.ToLower(svc.Protocol))}
 }
 
