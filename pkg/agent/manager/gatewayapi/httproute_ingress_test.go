@@ -632,7 +632,7 @@ func TestAnIngressUpdateKeepsWhatLoxilbIngressWrote(t *testing.T) {
 			h := httpRouteTestManager(existing)
 			route := &v1.HTTPRoute{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "shop"}}
 
-			if err := h.applyIngress(context.Background(), route, desired, existing); err != nil {
+			if _, err := h.applyIngress(context.Background(), route, desired, existing); err != nil {
 				t.Fatal(err)
 			}
 			if n := len(h.kubeClient.(*fake.Clientset).Actions()); n != 0 {
@@ -641,7 +641,7 @@ func TestAnIngressUpdateKeepsWhatLoxilbIngressWrote(t *testing.T) {
 
 			changed := desired.DeepCopy()
 			changed.Spec.DefaultBackend.Service.Port.Number = 8080
-			if err := h.applyIngress(context.Background(), route, changed, existing); err != nil {
+			if _, err := h.applyIngress(context.Background(), route, changed, existing); err != nil {
 				t.Fatal(err)
 			}
 			got, _ := h.kubeClient.NetworkingV1().Ingresses("apps").Get(context.Background(), "shop-1", metav1.GetOptions{})
@@ -677,7 +677,7 @@ func TestAnIngressUpdateTakesNoLoxilbIngressNoteFromTheRoute(t *testing.T) {
 	h := httpRouteTestManager(existing)
 	route := &v1.HTTPRoute{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "shop"}}
 
-	if err := h.applyIngress(context.Background(), route, desired, existing); err != nil {
+	if _, err := h.applyIngress(context.Background(), route, desired, existing); err != nil {
 		t.Fatal(err)
 	}
 	got, _ := h.kubeClient.NetworkingV1().Ingresses("apps").Get(context.Background(), "shop-1", metav1.GetOptions{})

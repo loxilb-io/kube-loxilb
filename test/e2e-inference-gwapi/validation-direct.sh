@@ -1446,6 +1446,85 @@ check "direct-gw's routes are served as before" "$(served_by shop.example.com /a
 check "the HTTP port stays with the direct routes" "$(ingress_ports_are "$TLS_PORT" && echo yes)" "yes"
 
 echo
+echo "=== D21. a route with a client certificate setting the HTTPS port does not have ==="
+# loxilb-ingress puts the HTTPS paths of every Ingress on its one port 443,
+# which asks for a client certificate as the oldest of them sets it. A route
+# that sets it otherwise (loxilb.io/mtls-frontend-*) has the HTTPS paths of
+# its Ingress left out. Each pod notes that on the Ingress, under
+# loxilb.io/client-cert-conflict.<pod> (loxilb-ingress #38), and the route's
+# status passes it on, naming the route the port follows. The route stays
+# accepted, and is served once it asks for what the port has.
+kubectl -n web get secret web-cert -o jsonpath='{.data.tls\.crt}' | base64 -d >"$WORK/d21-ca.crt"
+kubectl -n web create secret generic d21-client-ca --from-file=client-ca.crt="$WORK/d21-ca.crt" --dry-run=client -o yaml |
+  kubectl apply -f - >/dev/null
+kubectl apply -f - >/dev/null <<'YAML'
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: needs-cert
+  namespace: web
+  annotations:
+    loxilb.io/mtls-frontend-mode: required
+    loxilb.io/mtls-frontend-secret: d21-client-ca
+spec:
+  parentRefs: [{name: direct-gw, sectionName: https}]
+  hostnames: [cert.example.com]
+  rules: [{backendRefs: [{name: web-a, port: 80}]}]
+YAML
+cert_ingress() {
+  kubectl -n web get ingress -o json |
+    jq -c '[.items[] | select(.metadata.annotations["parent-http-route"]=="needs-cert")][0] // empty'
+}
+has_cert_ingress() { [[ -n "$(cert_ingress)" ]]; }
+cert_notes() { # what the pods noted on the route's Ingress
+  cert_ingress | jq -c '[.metadata.annotations | to_entries[]
+                         | select(.key | startswith("loxilb.io/client-cert-conflict.")) | .value | fromjson]'
+}
+cert_noted() { [[ "$(cert_notes | jq 'length')" -gt 0 ]]; }
+cert_event() {
+  kubectl -n web get events -o json --field-selector \
+    "involvedObject.kind=Ingress,involvedObject.name=$(cert_ingress | jq -r .metadata.name),reason=ClientCertConflict" |
+    jq -e '.items | length > 0'
+}
+cert_body() { curl -sk --max-time 3 --resolve "cert.example.com:$TLS_PORT:$VIP" "https://cert.example.com:$TLS_PORT/" | head -c 5; }
+poll 30 has_cert_ingress
+check "the route has its Ingress" "$(has_cert_ingress && echo yes)" "yes"
+if poll 30 cert_noted; then
+  ok "a loxilb-ingress pod notes on the Ingress that it leaves its HTTPS paths out"
+  # The Ingress the port follows is named by the route it was made for.
+  OWNER=$(cert_notes | jq -r '.[0].owner')
+  FOLLOWS=$(kubectl -n "${OWNER%/*}" get ingress "${OWNER#*/}" -o json 2>/dev/null | jq -r '
+    .metadata as $m
+    | if $m.annotations["gateway-api-controller"] == "loxilb.io/loxilb" and ($m.annotations["parent-http-route"] // "") != ""
+      then "HTTPRoute \($m.annotations["parent-http-route-namespace"] // $m.namespace)/\($m.annotations["parent-http-route"])"
+      else "Ingress \($m.namespace)/\($m.name)" end')
+  CERT_WANT="True/Accepted/Accepted; listener https: loxilb-ingress does not install its HTTPS paths: port 443 follows the client certificate setting of ${FOLLOWS:-Ingress $OWNER}, and this route asks for a different mode"
+  cert_told() { [[ "$(route_cond needs-cert Accepted)" == "$CERT_WANT" ]]; }
+  poll 15 cert_told
+  check "the route is accepted, and says what is left out and whose setting the port follows" "$(route_cond needs-cert Accepted)" "$CERT_WANT"
+  [[ "$(cert_body)" != web-a ]] && ok "the host is not served meanwhile" || bad "the host is not served meanwhile" "it is"
+
+  kubectl -n web annotate httproute needs-cert loxilb.io/mtls-frontend-mode- loxilb.io/mtls-frontend-secret- >/dev/null
+  cert_served() { [[ "$(cert_body)" == web-a ]]; }
+  cert_quiet() { [[ "$(route_cond needs-cert Accepted)" == True/Accepted/Accepted ]]; }
+  poll 30 cert_served
+  check "without the annotations the host is served" "$(cert_body)" "web-a"
+  poll 15 cert_quiet
+  check "and the route's status says no more of it" "$(route_cond needs-cert Accepted)" "True/Accepted/Accepted"
+  check "the pods' notes are off its Ingress" "$(cert_notes | jq 'length')" "0"
+elif cert_event >/dev/null 2>&1; then
+  note "loxilb-ingress leaves the route's HTTPS paths out and does not note why on its Ingress (an image from before its #38): the route's status is not checked"
+else
+  bad "the route's Ingress is left out for the port's setting" "no note and no ClientCertConflict event after 30s"
+fi
+kubectl -n web delete httproute needs-cert >/dev/null
+kubectl -n web delete secret d21-client-ca >/dev/null
+no_cert_ingress() { ! has_cert_ingress; }
+poll 20 no_cert_ingress
+poll 20 tls_served
+check "direct-gw's HTTPS listener is served as before" "$(tls_served && echo yes)" "yes"
+
+echo
 if [[ $fails -eq 0 ]]; then
   echo "SCENARIO-e2e-direct [OK]"
   exit 0

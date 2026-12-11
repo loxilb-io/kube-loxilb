@@ -39,6 +39,7 @@ import (
 	"k8s.io/client-go/informers"
 	clientset "k8s.io/client-go/kubernetes"
 	corev1lister "k8s.io/client-go/listers/core/v1"
+	netlister "k8s.io/client-go/listers/networking/v1"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/client-go/util/workqueue"
@@ -96,6 +97,14 @@ type HTTPRouteManager struct {
 	// wildcardHosts - as the Gateway manager's, so that the route's status
 	// says what its direct rules are.
 	wildcardHosts WildcardHosts
+	// What the loxilb-ingress pods note on a route's Ingress, read into the
+	// route's status (client_cert_conflict.go): the Ingresses, for a note
+	// that comes or goes and for the route of the Ingress one names, and
+	// the pods, whose notes are read while they are there.
+	ingressLister       netlister.IngressLister
+	ingressListerSynced cache.InformerSynced
+	podLister           corev1lister.PodLister
+	podListerSynced     cache.InformerSynced
 
 	queue workqueue.RateLimitingInterface
 }
@@ -118,6 +127,8 @@ func NewHTTPRouteManager(
 	gatewayClassInformer := sigsInformerFactory.Gateway().V1().GatewayClasses()
 	namespaceInformer := kubeInformerFactory.Core().V1().Namespaces()
 	serviceInformer := kubeInformerFactory.Core().V1().Services()
+	ingressInformer := kubeInformerFactory.Networking().V1().Ingresses()
+	podInformer := kubeInformerFactory.Core().V1().Pods()
 	manager := &HTTPRouteManager{
 		kubeClient:            kubeClient,
 		sigsClient:            sigsClient,
@@ -136,6 +147,10 @@ func NewHTTPRouteManager(
 		referenceGrants:          referenceGrants,
 		serviceLister:            serviceInformer.Lister(),
 		serviceListerSynced:      serviceInformer.Informer().HasSynced,
+		ingressLister:            ingressInformer.Lister(),
+		ingressListerSynced:      ingressInformer.Informer().HasSynced,
+		podLister:                podInformer.Lister(),
+		podListerSynced:          podInformer.Informer().HasSynced,
 
 		queue: workqueue.NewNamedRateLimitingQueue(workqueue.NewItemExponentialFailureRateLimiter(minRetryDelay, maxRetryDelay), "httpRoute"),
 	}
@@ -220,6 +235,23 @@ func NewHTTPRouteManager(
 			UpdateFunc: manager.namespaceUpdated,
 		},
 	)
+
+	// A loxilb-ingress pod notes on a route's Ingress that it leaves its
+	// HTTPS paths out, which the route's status says. The note counts while
+	// its pod is there.
+	ingressInformer.Informer().AddEventHandler(
+		cache.ResourceEventHandlerFuncs{
+			AddFunc:    func(cur interface{}) { manager.ingressNoted(nil, cur) },
+			UpdateFunc: manager.ingressNoted,
+		},
+	)
+	podInformer.Informer().AddEventHandler(cache.FilteringResourceEventHandler{
+		FilterFunc: isLoxilbIngressPod,
+		Handler: cache.ResourceEventHandlerFuncs{
+			AddFunc:    manager.loxilbIngressPodCameOrWent,
+			DeleteFunc: manager.loxilbIngressPodCameOrWent,
+		},
+	})
 
 	return manager
 }
@@ -538,7 +570,9 @@ func (h *HTTPRouteManager) Run(stopCh <-chan struct{}) {
 		h.gatewayListerSynced,
 		h.gatewayClassListerSynced,
 		h.namespaceListerSynced,
-		h.serviceListerSynced) {
+		h.serviceListerSynced,
+		h.ingressListerSynced,
+		h.podListerSynced) {
 		return
 	}
 	if !h.referenceGrants.WaitForSync(stopCh) {
@@ -614,7 +648,12 @@ func (h *HTTPRouteManager) syncHTTPRoute(httpRoute *v1.HTTPRoute) error {
 		return err
 	}
 
-	errs := h.applyIngresses(ctx, httpRoute, desired, existing)
+	applied, errs := h.applyIngresses(ctx, httpRoute, desired, existing)
+
+	// What loxilb-ingress leaves out of an Ingress is said of the Ingress
+	// as it is now: one changed here is a new generation of it, which the
+	// pods have yet to look at.
+	h.noteClientCertConflicts(httpRoute, parents, applied)
 
 	// The status says what the route attaches to, which does not wait for
 	// its Ingresses; a failure to write them is the route's to retry.
@@ -630,7 +669,9 @@ func (h *HTTPRouteManager) syncHTTPRoute(httpRoute *v1.HTTPRoute) error {
 }
 
 // applyIngresses - create and update the desired Ingresses, then delete the
-// route's others. existing and the keys below are namespace/name.
+// route's others. existing and the keys below are namespace/name. What comes
+// back is each desired Ingress as it is in the API server now: as written, or
+// as it was when the write failed.
 //
 // An Ingress that moves to another namespace - an HTTPS listener's, when the
 // route and its Gateway come to be in different namespaces or in the same -
@@ -639,8 +680,9 @@ func (h *HTTPRouteManager) syncHTTPRoute(httpRoute *v1.HTTPRoute) error {
 // has: a replacement installed first would be left without its certificate
 // until loxilb-ingress handled it again, up to 30 seconds later. Deleted
 // first, the replacement registers it again as it is installed.
-func (h *HTTPRouteManager) applyIngresses(ctx context.Context, httpRoute *v1.HTTPRoute, desired []*netv1.Ingress, existing map[string]*netv1.Ingress) []error {
+func (h *HTTPRouteManager) applyIngresses(ctx context.Context, httpRoute *v1.HTTPRoute, desired []*netv1.Ingress, existing map[string]*netv1.Ingress) (map[string]*netv1.Ingress, []error) {
 	var errs []error
+	applied := map[string]*netv1.Ingress{}
 	keep := map[string]bool{}
 	for _, ing := range desired {
 		keep[GenKey(ing.Namespace, ing.Name)] = true
@@ -664,14 +706,20 @@ func (h *HTTPRouteManager) applyIngresses(ctx context.Context, httpRoute *v1.HTT
 	}
 
 	for _, ing := range desired {
-		if err := h.applyIngress(ctx, httpRoute, ing, existing[GenKey(ing.Namespace, ing.Name)]); err != nil {
+		key := GenKey(ing.Namespace, ing.Name)
+		now, err := h.applyIngress(ctx, httpRoute, ing, existing[key])
+		if err != nil {
 			errs = append(errs, err)
+			now = existing[key]
+		}
+		if now != nil {
+			applied[key] = now
 		}
 	}
 	if len(errs) > 0 {
 		// The Ingresses left over stay until the rest are in place. One of
 		// them may still be serving a listener whose new Ingress failed.
-		return errs
+		return applied, errs
 	}
 
 	for key, ing := range existing {
@@ -680,7 +728,7 @@ func (h *HTTPRouteManager) applyIngresses(ctx context.Context, httpRoute *v1.HTT
 		}
 		deleteIngress(ing, "no listener it attaches to needs it")
 	}
-	return errs
+	return applied, errs
 }
 
 // movedElsewhere - whether a desired Ingress is for the same Gateway listener
@@ -834,6 +882,10 @@ type parentAttachment struct {
 	Unserved []string
 	// Notes - what listeners that serve the route leave out of it.
 	Notes []string
+	// Ingresses - the Ingress of each listener that serves the route with
+	// one. What loxilb-ingress leaves out of it is added to Notes once the
+	// Ingress is written (noteClientCertConflicts).
+	Ingresses []listenerIngressRef
 }
 
 // routeIngresses - the Ingresses the route should have, one for each listener
@@ -935,8 +987,14 @@ func (h *HTTPRouteManager) routeIngresses(httpRoute *v1.HTTPRoute) ([]*netv1.Ing
 			if len(notes) > 0 {
 				parent.Notes = append(parent.Notes, fmt.Sprintf("listener %s: %s", la.Listener.Name, strings.Join(notes, "; ")))
 			}
+			if ing == nil {
+				continue
+			}
+			if !lost {
+				parent.Ingresses = append(parent.Ingresses, listenerIngressRef{Listener: la.Listener.Name, Key: GenKey(ing.Namespace, ing.Name)})
+			}
 			// Two parentRefs can select the same listener.
-			if ing == nil || seen[GenKey(ing.Namespace, ing.Name)] {
+			if seen[GenKey(ing.Namespace, ing.Name)] {
 				continue
 			}
 			seen[GenKey(ing.Namespace, ing.Name)] = true
@@ -1054,13 +1112,18 @@ func ingressPlacement(httpRoute *v1.HTTPRoute, gateway *v1.Gateway, listener *v1
 // loxilb.io/direct-loadbalance-*. On an Ingress in another namespace than the
 // route's - its Gateway's - they would name what is there, the Gateway's
 // Secrets among them, so they are not carried.
+//
+// loxilb.io/programmed.<pod> and loxilb.io/client-cert-conflict.<pod> are
+// what the loxilb-ingress pods say of an Ingress. A route's own would say it
+// for them, of an Ingress no pod has looked at, and are never carried.
 func routeIngressAnnotations(route map[string]string, routeNamespace, namespace string) (map[string]string, []string) {
 	carried := make(map[string]string, len(route))
 	var left []string
 	for key, value := range route {
 		switch {
 		case key == "external-backend-service",
-			strings.HasPrefix(key, "service-") && strings.HasSuffix(key, "-namespace"):
+			strings.HasPrefix(key, "service-") && strings.HasSuffix(key, "-namespace"),
+			loxilbIngressNote(key):
 			left = append(left, key)
 		case namespace != routeNamespace &&
 			(strings.HasPrefix(key, "loxilb.io/mtls-") || strings.HasPrefix(key, "loxilb.io/direct-loadbalance-")):
@@ -1290,24 +1353,24 @@ func keepLoxilbIngressNotes(desired, existing map[string]string) map[string]stri
 }
 
 // applyIngress - create the Ingress, or bring the route's existing one of that
-// name to it.
-func (h *HTTPRouteManager) applyIngress(ctx context.Context, httpRoute *v1.HTTPRoute, desired, existing *netv1.Ingress) error {
+// name to it. What comes back is the Ingress as it is in the API server now.
+func (h *HTTPRouteManager) applyIngress(ctx context.Context, httpRoute *v1.HTTPRoute, desired, existing *netv1.Ingress) (*netv1.Ingress, error) {
 	ingresses := h.kubeClient.NetworkingV1().Ingresses(desired.Namespace)
 
 	if existing == nil {
-		_, err := ingresses.Create(ctx, desired, metav1.CreateOptions{})
+		created, err := ingresses.Create(ctx, desired, metav1.CreateOptions{})
 		if errors.IsAlreadyExists(err) {
 			// Not among the route's own, so made by someone else; it is
 			// not this manager's to overwrite.
-			return fmt.Errorf("HTTPRoute %s/%s: ingress %s/%s exists and was not made for the route: %w",
+			return nil, fmt.Errorf("HTTPRoute %s/%s: ingress %s/%s exists and was not made for the route: %w",
 				httpRoute.Namespace, httpRoute.Name, desired.Namespace, desired.Name, err)
 		}
 		if err != nil {
-			return fmt.Errorf("HTTPRoute %s/%s: create ingress %s/%s: %w", httpRoute.Namespace, httpRoute.Name, desired.Namespace, desired.Name, err)
+			return nil, fmt.Errorf("HTTPRoute %s/%s: create ingress %s/%s: %w", httpRoute.Namespace, httpRoute.Name, desired.Namespace, desired.Name, err)
 		}
 		klog.Infof("ingress %s/%s is created for listener %s of gateway %s/%s", desired.Namespace, desired.Name,
 			desired.Annotations["parent-listener"], desired.Annotations["parent-gateway-namespace"], desired.Annotations["parent-gateway"])
-		return nil
+		return created, nil
 	}
 
 	// The loxilb-ingress pods note on the Ingress which generation of it
@@ -1318,25 +1381,27 @@ func (h *HTTPRouteManager) applyIngress(ctx context.Context, httpRoute *v1.HTTPR
 	if equality.Semantic.DeepEqual(existing.Spec, desired.Spec) &&
 		maps.Equal(existing.Labels, desired.Labels) &&
 		maps.Equal(withoutLoxilbIngressNotes(existing.Annotations), withoutLoxilbIngressNotes(desired.Annotations)) {
-		return nil
+		return existing, nil
 	}
 
+	var written *netv1.Ingress
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		updated := existing.DeepCopy()
 		updated.Spec = desired.Spec
 		updated.Labels = desired.Labels
 		updated.Annotations = keepLoxilbIngressNotes(desired.Annotations, existing.Annotations)
-		_, err := ingresses.Update(ctx, updated, metav1.UpdateOptions{})
+		now, err := ingresses.Update(ctx, updated, metav1.UpdateOptions{})
 		if errors.IsConflict(err) {
 			if fresh, getErr := ingresses.Get(ctx, existing.Name, metav1.GetOptions{}); getErr == nil {
 				existing = fresh
 			}
 		}
+		written = now
 		return err
 	})
 	if err != nil {
-		return fmt.Errorf("HTTPRoute %s/%s: update ingress %s/%s: %w", httpRoute.Namespace, httpRoute.Name, desired.Namespace, desired.Name, err)
+		return nil, fmt.Errorf("HTTPRoute %s/%s: update ingress %s/%s: %w", httpRoute.Namespace, httpRoute.Name, desired.Namespace, desired.Name, err)
 	}
 	klog.Infof("ingress %s/%s is updated", desired.Namespace, desired.Name)
-	return nil
+	return written, nil
 }

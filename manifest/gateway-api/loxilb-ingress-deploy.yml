@@ -121,7 +121,9 @@ spec:
         app: loxilb-ingress
         app.kubernetes.io/instance: loxilb-ingress
         app.kubernetes.io/name: loxilb-ingress
-        # This build reports installed Ingresses as loxilb.io/programmed.<Pod name> annotations.
+        # This build reports installed Ingresses as loxilb.io/programmed.<Pod name> annotations,
+        # and HTTPS paths left out for the client certificate setting of port 443 as
+        # loxilb.io/client-cert-conflict.<Pod name> annotations.
         loxilb.io/programmed-report: "v1"
     spec:
       serviceAccountName: loxilb-ingress
