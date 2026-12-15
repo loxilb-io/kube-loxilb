@@ -138,9 +138,9 @@ kube-loxilb checks that the annotation parses and nothing more. Whether a cipher
 | Annotation | Description |
 | ---------- | ----------- |
 | <b>loxilb.io/connection-limit</b> | Ceiling on simultaneous connections across all endpoints of the service, enforced in eBPF. 0 or unset means unlimited. |
-| <b>loxilb.io/timeout-member-connect</b> | Seconds to wait for a backend connection. |
-| <b>loxilb.io/timeout-member-data</b> | Seconds a backend connection may stay idle. |
-| <b>loxilb.io/timeout-tcp-inspect</b> | Seconds allowed for TCP inspection. |
+| <b>loxilb.io/timeout-member-connect</b> | Milliseconds to wait for a backend connection. |
+| <b>loxilb.io/timeout-member-data</b> | Milliseconds a backend connection may stay idle. loxilb rounds it up to whole seconds. |
+| <b>loxilb.io/timeout-tcp-inspect</b> | Milliseconds a client has to send its request headers and, on a TLS listener, to finish its handshake. 0 or unset is loxilb's default, 10000. |
 | <b>loxilb.io/tls-ciphers</b> | OpenSSL cipher string, colon-separated -- one string, not a list. |
 | <b>loxilb.io/tls-versions</b> | Comma-separated, e.g. `"TLSv1.2,TLSv1.3"`. loxilb collapses it to a min/max range. |
 | <b>loxilb.io/alpn-protocols</b> | Comma-separated, e.g. `"h2,http/1.1"`. Advertised on both listener and pool. |
@@ -150,13 +150,15 @@ kube-loxilb checks that the annotation parses and nothing more. Whether a cipher
 | <b>loxilb.io/backend-ca-cert-id</b> | Names a CA certificate <b>already registered in loxilb</b>. Distinct from the Secret-mounted `loxilb.io/mtls-backend-ca-secret`: separate mechanism, separate dataplane slot, and the two do not collide. |
 | <b>loxilb.io/backend-client-cert-id</b> | The same for the client certificate. |
 
+<b>One value per listener.</b> The connection limit and the three timeouts belong to a listener -- address, port and protocol -- and not to a rule: loxilb keeps one of each for all the fullproxy rules there, and a build that checks it refuses a rule declaring another. Services share a listener when several InferencePools are served through one Gateway listener. kube-loxilb settles it before a rule is sent: the values of the oldest fullproxy Service on the listener hold -- for a Service generated from an InferencePool, the pool's age counts -- and a Service declaring another is not programmed, and has its rules taken back, until they agree. It gets a `ListenerSettingConflict` event naming the annotation and both values. The values are compared as they are sent: an annotation left out and `"0"` are the same, and so is a `timeout-tcp-inspect` of `"10000"`.
+
 Example:
 
 ```yaml
 metadata:
   annotations:
     loxilb.io/connection-limit: "5000"
-    loxilb.io/timeout-member-data: "50"
+    loxilb.io/timeout-member-data: "50000"
     loxilb.io/tls-versions: "TLSv1.2,TLSv1.3"
     loxilb.io/alpn-protocols: "h2,http/1.1"
     loxilb.io/hsts-max-age: "31536000"

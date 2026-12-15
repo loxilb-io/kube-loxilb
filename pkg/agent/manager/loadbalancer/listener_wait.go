@@ -33,6 +33,10 @@ import (
 // one (HTTP 400). So the first Services to change are refused until the
 // others have changed as well, or yielded and taken their rules off.
 //
+// The connection settings of a listener (listenerSettings) change the same
+// way, and are refused the same way by a gateway that keeps one of each per
+// listener. What follows holds for both.
+//
 // Such a refusal is waited out rather than backed off: the refused Service is
 // queued again as soon as each Service whose rule held the old policy has had
 // its sync, the sync that takes that rule off or sends it with the new
@@ -43,30 +47,35 @@ import (
 // back here would not be reported at all.
 
 // errListenerWait - every peer refused the Service's rule while other
-// Services' rules on its listener declared another credential policy, and
-// those have not had their sync since.
-var errListenerWait = errors.New("waiting for the other rules on the listener to take the same credential policy")
+// Services' rules on its listener declared another credential policy or other
+// connection settings, and those have not had their sync since.
+var errListenerWait = errors.New("waiting for the other rules on the listener to take the same credential policy and connection settings")
 
 // listenerWait - the Services a refused Service waits for, by cache key, each
 // with whether it has had a sync since the wait began.
 type listenerWait map[string]bool
 
-// declaresOtherPolicy - whether one of models is a fullproxy rule declaring
-// another credential policy than lb.
-func declaresOtherPolicy(models []api.LoadBalancerModel, lb api.LoadBalancerModel) bool {
+// holdsListenerOtherwise - whether one of models is a fullproxy rule declaring
+// another credential policy than lb, or other connection settings: what the
+// gateway keeps one of for a listener.
+func holdsListenerOtherwise(models []api.LoadBalancerModel, lb api.LoadBalancerModel) bool {
+	settings := listenerSettingsFrom(lb.Service.GatewayArgs)
 	for _, other := range models {
-		if other.Service.Mode == api.LBModeFullProxy &&
-			(other.Service.APIKeyAuth != lb.Service.APIKeyAuth || other.Service.JwtAuthProfile != lb.Service.JwtAuthProfile) {
+		if other.Service.Mode != api.LBModeFullProxy {
+			continue
+		}
+		if other.Service.APIKeyAuth != lb.Service.APIKeyAuth || other.Service.JwtAuthProfile != lb.Service.JwtAuthProfile ||
+			listenerSettingsFrom(other.Service.GatewayArgs) != settings {
 			return true
 		}
 	}
 	return false
 }
 
-// policyHolders - the other Services with a rule on lb's listener, installed
-// on the peer host or not known not to be, declaring another credential
-// policy than lb.
-func (m *Manager) policyHolders(self string, lb api.LoadBalancerModel, host string) []string {
+// otherwiseHolders - the other Services with a rule on lb's listener,
+// installed on the peer host or not known not to be, declaring another
+// credential policy than lb or other connection settings.
+func (m *Manager) otherwiseHolders(self string, lb api.LoadBalancerModel, host string) []string {
 	var keys []string
 	for key, entry := range m.lbCache {
 		if key == self {
@@ -80,7 +89,7 @@ func (m *Manager) policyHolders(self string, lb api.LoadBalancerModel, host stri
 			if st, known := sp.peers[host]; known && st.phase != peerInstalled {
 				continue
 			}
-			if declaresOtherPolicy(sp.LbModelList, lb) {
+			if holdsListenerOtherwise(sp.LbModelList, lb) {
 				keys = append(keys, key)
 				break
 			}
@@ -91,8 +100,9 @@ func (m *Manager) policyHolders(self string, lb api.LoadBalancerModel, host stri
 
 // listenerHolders - the Services the peers' refusals of lb wait for: on each
 // peer that refused it, the other Services whose rules on its listener
-// declare another policy. ok is false unless every refusal is a 400 with some
-// such Service: any other is not about the listener's policy.
+// declare another policy or other connection settings. ok is false unless
+// every refusal is a 400 with some such Service: any other is not about what
+// the listener holds.
 func (m *Manager) listenerHolders(self string, lb api.LoadBalancerModel, clients []*api.LoxiClient, errs []error) (holders []string, ok bool) {
 	seen := map[string]bool{}
 	for i, err := range errs {
@@ -102,7 +112,7 @@ func (m *Manager) listenerHolders(self string, lb api.LoadBalancerModel, clients
 		if api.StatusCodeOf(err) != http.StatusBadRequest {
 			return nil, false
 		}
-		keys := m.policyHolders(self, lb, clients[i].Host)
+		keys := m.otherwiseHolders(self, lb, clients[i].Host)
 		if len(keys) == 0 {
 			return nil, false
 		}

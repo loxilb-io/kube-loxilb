@@ -33,15 +33,16 @@ const inferencePoolLabel = "loxilb.io/inference-pool"
 // repeated on the pool, since that is the object the operator wrote and
 // looks at; the generated Service is ours.
 var poolWarningReasons = map[string]bool{
-	ReasonInvalidInferenceConfig: true,
-	ReasonFlowControlIgnored:     true,
-	ReasonAuthNotSupported:       true,
-	ReasonLoxiLBRejected:         true,
-	ReasonListenerAuthConflict:   true,
-	ReasonListenerRouteConflict:  true,
-	ReasonProfileNotFound:        true,
-	ReasonProfileNotProgrammed:   true,
-	ReasonPoolServiceRefused:     true,
+	ReasonInvalidInferenceConfig:  true,
+	ReasonFlowControlIgnored:      true,
+	ReasonAuthNotSupported:        true,
+	ReasonLoxiLBRejected:          true,
+	ReasonListenerAuthConflict:    true,
+	ReasonListenerSettingConflict: true,
+	ReasonListenerRouteConflict:   true,
+	ReasonProfileNotFound:         true,
+	ReasonProfileNotProgrammed:    true,
+	ReasonPoolServiceRefused:      true,
 }
 
 // SetInferencePoolLister - the InferencePools, for the Services generated from

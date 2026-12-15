@@ -78,6 +78,10 @@ type fakeLoxiLB struct {
 	// jwt_auth_profile than a stored rule on its address, port and protocol,
 	// as the gateway does.
 	onePolicyPerListener bool
+	// oneSettingPerListener refuses a rule declaring another connection limit
+	// or timeout than a stored rule on its address, port and protocol, as a
+	// gateway that keeps one of each for a listener does.
+	oneSettingPerListener bool
 	// oneRulePerKey refuses a rule whose key a stored rule with another id
 	// holds, with the 409 a POST of a rule already there gets, as the gateway
 	// does: it keeps one rule for a key, and does not change its mode.
@@ -221,6 +225,39 @@ func (f *fakeLoxiLB) listenerPolicyConflict(body []byte) bool {
 	return false
 }
 
+// listenerSettingConflict - the connection setting a stored rule other than
+// the POSTed one, on its address, port and protocol, declares another value
+// of, with that rule's model; "" when there is none. A timeoutTcpInspect of 0
+// counts as its default.
+func (f *fakeLoxiLB) listenerSettingConflict(body []byte) (setting, model string) {
+	var posted struct {
+		Service map[string]any `json:"serviceArguments"`
+	}
+	if err := json.Unmarshal(body, &posted); err != nil {
+		return "", ""
+	}
+	value := func(rule map[string]any, name string) float64 {
+		v, _ := rule[name].(float64)
+		if name == "timeoutTcpInspect" && v == 0 {
+			v = defaultTimeoutTCPInspect
+		}
+		return v
+	}
+	for id, rule := range f.rules {
+		if id == posted.Service["id"] || fmt.Sprint(rule["externalIP"]) != fmt.Sprint(posted.Service["externalIP"]) ||
+			fmt.Sprint(rule["port"]) != fmt.Sprint(posted.Service["port"]) ||
+			fmt.Sprint(rule["protocol"]) != fmt.Sprint(posted.Service["protocol"]) {
+			continue
+		}
+		for _, name := range []string{"connectionLimit", "timeoutTcpInspect", "timeoutMemberConnect", "timeoutMemberData"} {
+			if value(rule, name) != value(posted.Service, name) {
+				return name, fmt.Sprint(rule["model_name"])
+			}
+		}
+	}
+	return "", ""
+}
+
 func newFakeLoxiLB(t *testing.T, product string) *fakeLoxiLB {
 	t.Helper()
 
@@ -310,6 +347,10 @@ func newFakeLoxiLB(t *testing.T, product string) *fakeLoxiLB {
 			if answer.status == 0 && f.onePolicyPerListener && f.listenerPolicyConflict(body) {
 				answer = fakeAnswer{status: http.StatusBadRequest, result: "rules that share a listener share its " +
 					"credential policy, so they must declare the same api_key_auth and jwt_auth_profile"}
+			}
+			if setting, model := f.listenerSettingConflict(body); answer.status == 0 && f.oneSettingPerListener && setting != "" {
+				answer = fakeAnswer{status: http.StatusBadRequest, result: fmt.Sprintf("%s: the rule with path \"/\", "+
+					"model %q is already on this address, port and protocol with a different value", setting, model)}
 			}
 			if answer.status == 0 && f.oneRulePerKey && f.keyHeld(body) {
 				answer = fakeAnswer{status: http.StatusConflict, result: "lbrule-exist error: cant modify fullproxy rule mode"}
