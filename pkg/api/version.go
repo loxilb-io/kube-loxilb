@@ -43,6 +43,13 @@ const FeatureNoEndpointRule = "no_endpoint_rule"
 // host as it is and match it against no request.
 const FeatureWildcardHost = "wildcard_host"
 
+// FeatureForwardedFor - the `features` entry of a gateway build that takes
+// forwarded_for and writes the three X-Forwarded-* headers of a rule that
+// sets it. Builds without it accept the field and drop it: the rule is
+// installed, the headers are not written, and the field is absent when the
+// rule is read back.
+const FeatureForwardedFor = "forwarded_for"
+
 // VersionModel - response of GET /netlox/v1/version.
 type VersionModel struct {
 	Version   string `json:"version,omitempty"`

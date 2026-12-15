@@ -257,6 +257,16 @@ type LoadBalancerService struct {
 	// backend has no ready endpoint, 500 when its backend is invalid. Sent
 	// only with no endpoints, to a peer listing FeatureNoEndpointRule.
 	NoEndpointStatus int32 `json:"no_endpoint_status,omitempty"`
+	// ForwardedFor - the gateway writes X-Forwarded-For, X-Forwarded-Proto and
+	// X-Forwarded-Host on every request the rule takes: the client socket's
+	// peer address, the scheme of the client connection and the request's
+	// own Host, after removing what the client sent under those names. The
+	// value belongs to the rule, so rules sharing a listener may differ.
+	// Only a fullproxy, IPv4, tcp rule whose backend_protocol is http1 may
+	// set it, and not with sockMapMode both or request; the gateway refuses
+	// any other (400). Read back true when set and absent otherwise. It is
+	// for the caller to send it only to a peer listing FeatureForwardedFor.
+	ForwardedFor bool `json:"forwarded_for,omitempty"`
 
 	// AIArgs - loxilb-inference-gateway-only fields. Embedded, not named,
 	// because they sit flat inside serviceArguments on the wire. Promoted

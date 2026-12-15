@@ -514,6 +514,7 @@ func StripGatewayFields(m *LoadBalancerModel) {
 	// arrays are shared with the caller's model too.
 	m.Service.GatewayTLSLists = GatewayTLSLists{}
 	m.Service.NoEndpointStatus = 0
+	m.Service.ForwardedFor = false
 	translateProbeForPlainPeer(m)
 	m.Endpoints = stripGatewayEndpointFields(m.Endpoints)
 }
