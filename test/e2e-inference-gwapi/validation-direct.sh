@@ -1159,7 +1159,7 @@ echo "=== D19. the Gateway and the routes of Run:ai ==="
 # a certificate each in the Gateway's namespace, and routes without a
 # sectionName in other namespaces (fixtures/runai.yaml). All of it goes
 # through loxilb-ingress. What the gateways under it do not do yet is noted:
-# they set no response header, rewrite no path, and add no X-Forwarded-For.
+# they set no response header and rewrite no path.
 RAI=rai.example.com
 RAI_PORT=443
 rai_backend() { # <namespace> <name> <service port> - an echo backend (fixtures/echo-serve.sh)
@@ -1306,11 +1306,173 @@ fi
 RAI_PATH=$(rai "$RAI" /proj1/nim/v1/models | sed -n 's/^request=[A-Z]* \([^ ]*\).*/\1/p')
 [[ "$RAI_PATH" == /v1/models ]] && ok "the NIM's backend gets its path without the prefix" ||
   note "the NIM's backend gets $RAI_PATH, not /v1/models: the gateway rewrites no path"
-if rai "proj1-wl.$RAI" / | grep -qi '^x-forwarded-for:'; then
-  ok "the backend is told the client's address"
+
+# X-Forwarded-For. loxilb-ingress writes it, with X-Forwarded-Proto and
+# X-Forwarded-Host, in place of what the client sent, on an Ingress annotated
+# loxilb.io/forwarded-for: "true" (loxilb-io/loxilb-ingress#40). kube-loxilb
+# writes that for a Gateway annotated so while every loxilb-ingress pod lists
+# forwarded-for in its loxilb.io/ingress-features annotation, as the
+# manifest's pod template does, and a route's own annotation comes before its
+# Gateway's. The address is the one loxilb-ingress sees the connection from,
+# which behind a gateway in onearm is not the client's.
+RAI_SENT=192.0.2.99
+rai_xff() { # <host> <path> [curl arguments] -> each X-Forwarded-For the backend got of a request that brought one
+  rai "$1" "$2" -H "X-Forwarded-For: $RAI_SENT" "${@:3}" | tr -d '\r' | grep -i '^x-forwarded-for:' | sed 's/^[^:]*: *//' | paste -sd'|'
+}
+rai_xff_is() { [[ "$(rai_xff "$1" "$2")" == "$3" ]]; } # <host> <path> <value>
+rai_xff_written() { # <host> <path> - one address, and not the client's
+  local got
+  got=$(rai_xff "$1" "$2")
+  [[ "$got" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ && "$got" != "$RAI_SENT" ]]
+}
+rai_ff() { # -> the loxilb.io/forwarded-for of the Gateway's Ingresses, "-" for one without
+  kubectl get ingress -A -o json | jq -r '[.items[] | select(.metadata.annotations["parent-gateway"] == "runai-gw")
+    | .metadata.annotations["loxilb.io/forwarded-for"] // "-"] | unique | join(",")'
+}
+rai_ff_is() { [[ "$(rai_ff)" == "$1" ]]; }
+rai_pods() { kubectl -n kube-system get pods -l app=loxilb-ingress -o json | jq -c '[.items[] | select(.metadata.deletionTimestamp == null)]'; }
+rai_reads_ff() { # every loxilb-ingress pod lists forwarded-for
+  rai_pods | jq -e 'length > 0 and all(.[]; (.metadata.annotations["loxilb.io/ingress-features"] // "")
+                    | split(",") | map(gsub("^ +| +$"; "")) | any(. == "forwarded-for"))' >/dev/null
+}
+rai_unapplied() { rai_cond runai-proj1 wl-host Accepted | grep -o "the Gateway's loxilb.io/forwarded-for is not applied.*"; }
+rai_quiet() { [[ -z "$(rai_unapplied)" ]]; }
+rai_probe() { # <file> <host> <path> - "<time> <who answered>" a request, until $PROBE.stop is there
+  while [[ ! -e "$PROBE.stop" ]]; do
+    printf '%s %s\n' "$(date +%s.%N | cut -c1-14)" "$(rai_svc "$2" "$3" --max-time 2)"
+    sleep 0.05
+  done >"$1"
+}
+check "with nothing asking for it, the backend gets the X-Forwarded-For the client sent" "$(rai_xff "proj1-wl.$RAI" /)" "$RAI_SENT"
+kubectl -n runai annotate gateway runai-gw loxilb.io/forwarded-for=true --overwrite >/dev/null
+if rai_reads_ff; then
+  poll 60 rai_ff_is true
+  check "the Gateway asks for X-Forwarded-For: each of its Ingresses is annotated" "$(rai_ff)" "true"
+  poll 60 rai_xff_written "proj1-wl.$RAI" /
+  RAI_FROM=$(rai_xff "proj1-wl.$RAI" /)
+  if rai_xff_written "proj1-wl.$RAI" /; then
+    ok "the backend gets one X-Forwarded-For, an address, without what the client sent"
+  else
+    bad "the backend gets one X-Forwarded-For, an address, without what the client sent" "$RAI_FROM"
+  fi
+  note "X-Forwarded-For is $RAI_FROM, where loxilb-ingress sees the connection from, not the client's $NET_GATEWAY"
+  check "and X-Forwarded-Proto and X-Forwarded-Host in place of the client's" \
+    "$(rai "proj1-wl.$RAI" / -H 'X-Forwarded-Proto: gopher' -H 'X-Forwarded-Host: other.example' | tr -d '\r' |
+      grep -i -E '^x-forwarded-(proto|host):' | tr -d ' ' | tr 'A-Z' 'a-z' | sort | tr '\n' ' ')" \
+    "x-forwarded-host:proj1-wl.$RAI x-forwarded-proto:https "
+  RAI_NOT=""
+  for hp in "$RAI=/" "$RAI=/cluster-api/v1" "$RAI=/proj1/wl2/tree" "$RAI=/proj1/nim/v1" "svc1-ns1.runai-inference.$RAI=/"; do
+    poll 30 rai_xff_is "${hp%%=*}" "${hp#*=}" "$RAI_FROM" || RAI_NOT+="${hp%%=*}${hp#*=} "
+  done
+  check "the Gateway's other routes whose backends do not get it" "$RAI_NOT" ""
+  check "no route says it is not applied" "$(rai_unapplied)" ""
+
+  # A route's own annotation comes first: one that says false is left out, on
+  # the port and the host its Gateway's other routes are served on.
+  kubectl -n runai-backend annotate httproute runai-backend loxilb.io/forwarded-for=false --overwrite >/dev/null
+  poll 60 rai_xff_is "$RAI" / "$RAI_SENT"
+  check "a route annotated false: its backend gets what the client sent" "$(rai_xff "$RAI" /)" "$RAI_SENT"
+  check "the routes beside it, on its host and on another, get loxilb-ingress's still" \
+    "$(rai_xff "$RAI" /cluster-api/v1),$(rai_xff "proj1-wl.$RAI" /)" "$RAI_FROM,$RAI_FROM"
+
+  # loxilb-ingress takes an Ingress's rules out and puts them in again when
+  # the annotation changes, and a request to that route can go unanswered
+  # meanwhile. The route beside it, on the same host, keeps its rules.
+  PROBE="$WORK/d19-requests"
+  rm -f "$PROBE".*
+  rai_probe "$PROBE.changed" "$RAI" / &
+  RAI_P1=$!
+  rai_probe "$PROBE.beside" "$RAI" /cluster-api/v1 &
+  RAI_P2=$!
+  sleep 2
+  kubectl -n runai-backend annotate httproute runai-backend loxilb.io/forwarded-for- >/dev/null
+  poll 60 rai_xff_is "$RAI" / "$RAI_FROM"
+  check "the annotation gone from the route, its Gateway's holds for it again" "$(rai_xff "$RAI" /)" "$RAI_FROM"
+  for v in false true false; do
+    sleep 1
+    kubectl -n runai-backend annotate httproute runai-backend loxilb.io/forwarded-for=$v --overwrite >/dev/null
+    [[ $v == true ]] && poll 60 rai_xff_is "$RAI" / "$RAI_FROM" || poll 60 rai_xff_is "$RAI" / "$RAI_SENT"
+  done
+  sleep 1
+  kubectl -n runai-backend annotate httproute runai-backend loxilb.io/forwarded-for- >/dev/null
+  poll 60 rai_xff_is "$RAI" / "$RAI_FROM"
+  sleep 2
+  touch "$PROBE.stop"
+  wait "$RAI_P1" "$RAI_P2"
+  if [[ $(wc -l <"$PROBE.beside") -lt 20 ]]; then
+    bad "requests to the route beside it while a route's annotation changed" "only $(wc -l <"$PROBE.beside") sent"
+  else
+    check "requests to the route beside it that went unanswered while a route's annotation changed five times" \
+      "$(awk '$2 != "cluster-api"' "$PROBE.beside" | wc -l)" 0
+  fi
+  note "$(awk '$2 != "traefik"' "$PROBE.changed" | wc -l) of $(wc -l <"$PROBE.changed") requests to the route went unanswered while its loxilb.io/forwarded-for changed five times: loxilb-ingress takes the Ingress's rules out and puts them in again"
+
+  # loxilb-ingress restarts. With its one pod on its way out there is, for a
+  # while, no pod to list the feature: the annotation stays on the Ingresses,
+  # and no request is answered with the X-Forwarded-For the client sent,
+  # neither by the pod that goes nor by the one that comes.
+  rm -f "$PROBE".*
+  (while [[ ! -e "$PROBE.stop" ]]; do
+    printf '%s %s\n' "$(date +%s.%N | cut -c1-14)" "$(rai_xff "proj1-wl.$RAI" / --max-time 2)"
+    sleep 0.05
+  done >"$PROBE.xff") &
+  RAI_P1=$!
+  (while [[ ! -e "$PROBE.stop" ]]; do
+    printf '%s %s\n' "$(date +%s.%N | cut -c1-14)" "$(rai_ff)"
+    sleep 0.2
+  done >"$PROBE.ff") &
+  RAI_P2=$!
+  sleep 2
+  kubectl -n kube-system rollout restart ds/loxilb-ingress >/dev/null
+  kubectl -n kube-system rollout status ds/loxilb-ingress --timeout=180s >/dev/null ||
+    bad "loxilb-ingress restarted" "rollout did not finish"
+  poll 60 rai_served
+  poll 60 rai_xff_is "proj1-wl.$RAI" / "$RAI_FROM"
+  sleep 3
+  touch "$PROBE.stop"
+  wait "$RAI_P1" "$RAI_P2"
+  check "the Ingresses keep the annotation while loxilb-ingress restarts" "$(awk '{print $2}' "$PROBE.ff" | sort -u | paste -sd' ')" "true"
+  if [[ $(awk -v w="$RAI_FROM" '$2 == w' "$PROBE.xff" | wc -l) -lt 20 ]]; then
+    bad "requests answered while loxilb-ingress restarted" "only $(awk -v w="$RAI_FROM" '$2 == w' "$PROBE.xff" | wc -l) of $(wc -l <"$PROBE.xff") with loxilb-ingress's X-Forwarded-For"
+  else
+    check "requests answered with the client's X-Forwarded-For while loxilb-ingress restarted" \
+      "$(awk -v s="$RAI_SENT" 'index($0, s)' "$PROBE.xff" | wc -l)" 0
+  fi
+
+  # A pod that stops listing it, as one running an image without it would not
+  # list it: it goes from the Ingresses, and the routes say why.
+  RAI_POD=$(rai_pods | jq -r '.[0].metadata.name')
+  kubectl -n kube-system annotate pod "$RAI_POD" loxilb.io/ingress-features- >/dev/null
+  poll 60 rai_ff_is -
+  check "a loxilb-ingress pod stops listing it: it is off the Gateway's Ingresses" "$(rai_ff)" "-"
+  poll 30 rai_unapplied
+  check "and the route says so, naming the pod" "$(rai_unapplied)" \
+    "the Gateway's loxilb.io/forwarded-for is not applied: loxilb-ingress pod kube-system/$RAI_POD does not list forwarded-for in the loxilb.io/ingress-features annotation"
+  poll 60 rai_xff_is "proj1-wl.$RAI" / "$RAI_SENT"
+  check "and the backend gets what the client sent" "$(rai_xff "proj1-wl.$RAI" /)" "$RAI_SENT"
+  kubectl -n kube-system annotate pod "$RAI_POD" loxilb.io/ingress-features=forwarded-for >/dev/null
+  poll 60 rai_ff_is true
+  check "the pod lists it again: it is back on the Ingresses" "$(rai_ff)" "true"
+  poll 60 rai_xff_is "proj1-wl.$RAI" / "$RAI_FROM"
+  poll 30 rai_quiet
+  check "and the backend gets loxilb-ingress's, the route saying nothing of it" "$(rai_xff "proj1-wl.$RAI" /)$(rai_unapplied)" "$RAI_FROM"
 else
-  note "the backend gets no X-Forwarded-For: the gateway adds it only where an L7 policy is attached"
+  # An image that does not read the annotation (LOXILB_INGRESS_FEATURES=).
+  poll 30 rai_unapplied
+  check "no loxilb-ingress pod lists forwarded-for: the Gateway's Ingresses are without it" "$(rai_ff)" "-"
+  RAI_WHY=$(rai_unapplied)
+  [[ "$RAI_WHY" == *"not list forwarded-for in the loxilb.io/ingress-features annotation" ]] &&
+    ok "and the route says it is not applied, and which pod does not list it" ||
+    bad "and the route says it is not applied, and which pod does not list it" "$RAI_WHY"
+  note "the backend gets no X-Forwarded-For of loxilb-ingress's: its pods do not list forwarded-for"
 fi
+kubectl -n runai annotate gateway runai-gw loxilb.io/forwarded-for- >/dev/null
+poll 60 rai_ff_is -
+check "the annotation gone from the Gateway, it is off its Ingresses" "$(rai_ff)" "-"
+poll 60 rai_xff_is "proj1-wl.$RAI" / "$RAI_SENT"
+poll 30 rai_quiet
+check "and the backend gets what the client sent, the route saying nothing of it" "$(rai_xff "proj1-wl.$RAI" /)$(rai_unapplied)" "$RAI_SENT"
+poll 60 rai_served
 
 # A pool on the inference listener (fixtures/runai-pool.yaml). A pool's rule
 # terminates no TLS, so it is not served on an HTTPS listener: the pool and
@@ -1347,6 +1509,39 @@ check "the routes and the Gateway gone, their Ingresses" \
 kubectl delete namespace runai runai-backend knative-serving runai-proj1 --wait=false >/dev/null 2>&1
 poll 30 served_by shop.example.com /api/x web-a
 check "direct-gw's routes are served as before" "$(served_by shop.example.com /api/x web-a && tls_served && echo yes)" "yes"
+
+echo "=== D19b. a Gateway with direct routes asks for X-Forwarded-For ==="
+# The rules kube-loxilb sends the gateways for an HTTP listener's routes are
+# sent without it, and those routes say so. The HTTPS listener's route is
+# loxilb-ingress's, and its Ingress is annotated as any Gateway's is.
+direct_unapplied() { route_cond shop-api Accepted | grep -o "the Gateway's loxilb.io/forwarded-for is not applied.*"; }
+direct_quiet() { [[ -z "$(direct_unapplied)" ]]; }
+direct_ff() { # -> the loxilb.io/forwarded-for of direct-gw's Ingresses and of its ingress service, "-" for one without
+  kubectl get ingress -A -o json | jq -r '[.items[] | select(.metadata.annotations["parent-gateway"] == "direct-gw")
+    | .metadata.annotations["loxilb.io/forwarded-for"] // "-"] | unique | join(",")' | tr '\n' ' '
+  kubectl -n web get svc direct-gw-ingress-service -o json | jq -r '.metadata.annotations["loxilb.io/forwarded-for"] // "-"'
+}
+direct_ff_is() { [[ "$(direct_ff)" == "$1" ]]; }
+kubectl -n web annotate gateway direct-gw loxilb.io/forwarded-for=true --overwrite >/dev/null
+poll 30 direct_unapplied
+DIRECT_WHY=$(direct_unapplied)
+[[ "$DIRECT_WHY" == "the Gateway's loxilb.io/forwarded-for is not applied: the listener is served by direct rules, which are sent without it"* ]] &&
+  ok "a route served by direct rules says X-Forwarded-For is not applied to it" ||
+  bad "a route served by direct rules says X-Forwarded-For is not applied to it" "$(route_cond shop-api Accepted)"
+if rai_reads_ff; then
+  poll 30 direct_ff_is "true true"
+  check "the HTTPS listener's Ingress is annotated" "$(direct_ff | cut -d' ' -f1)" "true"
+else
+  note "no loxilb-ingress pod lists forwarded-for: the HTTPS listener's Ingress is not annotated"
+fi
+poll 30 tls_served
+check "both listeners are served as before" "$(served_by shop.example.com /api/x web-a && tls_served && echo yes)" "yes"
+kubectl -n web annotate gateway direct-gw loxilb.io/forwarded-for- >/dev/null
+poll 30 direct_quiet
+poll 30 direct_ff_is "- -"
+check "the annotation gone from the Gateway: the route says nothing of it, and the Ingress is without it" \
+  "$(direct_unapplied)$(direct_ff)" "- -"
+poll 30 tls_served
 
 echo "=== D20. the ingress service keeps its Gateway's annotations and traffic policy ==="
 # direct-gw's HTTPS listener goes through loxilb-ingress, behind an L4 rule of
