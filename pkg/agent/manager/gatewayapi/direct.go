@@ -97,8 +97,9 @@ type ReleasePorts func(namespace, name string, ports []int32) (map[int32]bool, e
 // A port is direct when every peer is the gateway, the Gateway's address is
 // IPv4 - the gateway proxies IPv4 only, and takes an IPv6 rule only to drop
 // its traffic - every listener on it is HTTP, and no InferencePool serves a
-// listener on it. HTTPS waits for the gateway to pick wildcard certificates
-// by SNI and to keep hostnames to their certificates.
+// listener on it. HTTPS waits for httproute_direct: the gateway keeping
+// hostnames to their certificates (cert_hostnames) and refusing an unknown
+// SNI (sni_strict). Wildcard certificates are picked by SNI since v0.9.9.2.
 func directPortsOf(gw *v1.Gateway, claimed map[v1.SectionName]bool, peers DirectPeers) (direct map[v1.PortNumber]bool, why map[v1.PortNumber]string, held map[v1.PortNumber]bool) {
 	direct = map[v1.PortNumber]bool{}
 	why = map[v1.PortNumber]string{}
