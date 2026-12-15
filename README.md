@@ -420,6 +420,24 @@ wrote is read while the pod is there and for the Ingress as it is: after the rou
 says so again once the pods have looked at its new Ingress. With an earlier loxilb-ingress, the Ingress
 has a `ClientCertConflict` event and the route's status does not say it.
 
+`loxilb.io/forwarded-for: "true"` on a Gateway has loxilb-ingress write `X-Forwarded-For`,
+`X-Forwarded-Proto` and `X-Forwarded-Host` itself on every request of the Gateway's routes, after
+removing what the client sent under those names. kube-loxilb writes the annotation on the routes'
+Ingresses. A route with the annotation of its own keeps what it says, so `"false"` leaves one route out
+and `"true"` asks for one route alone. Without it the three headers reach the backend as the client
+sent them, and an HTTPS listener adds its own `X-Forwarded-Proto` and `X-Forwarded-Host` beside them.
+
+- The address written is the one the loxilb-ingress pod sees the connection from. Behind the gateways in
+  front of it that is a gateway's or a node's address, not the client's: the header says that the
+  client's own value is gone, and does not say who the client is.
+- A loxilb-ingress built on 2026-12-15 or later reads the annotation, and earlier ones pass it by. Each
+  pod lists what it reads in its `loxilb.io/ingress-features` annotation, which
+  `manifest/gateway-api/loxilb-ingress-deploy.yml` sets. kube-loxilb writes a Gateway's annotation only
+  while every loxilb-ingress pod lists `forwarded-for`; until then the route's status says that it is not
+  applied, and which pods do not list it.
+- It is applied through loxilb-ingress only. On a listener served by direct rules it is not, and the
+  route's status says so.
+
 ### Inference Extension (InferencePool)
 
 Start with `--inferenceExtension` (which needs `--gatewayAPI`) to serve

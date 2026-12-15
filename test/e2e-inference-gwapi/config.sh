@@ -128,7 +128,7 @@ kubectl apply -f "$WORK/kube-loxilb.yaml" >/dev/null || die "kube-loxilb"
 # loxilb-ingress serves the listeners a Gateway hands it through its ingress
 # Service, as the repository's manifest deploys it: in kube-system, with the
 # default certificate it mounts.
-say "8a. loxilb-ingress ($LOXILB_INGRESS_IMAGE${LOXILB_INGRESS_MANIFEST:+, $LOXILB_INGRESS_MANIFEST})"
+say "8a. loxilb-ingress ($LOXILB_INGRESS_IMAGE${LOXILB_INGRESS_MANIFEST:+, $LOXILB_INGRESS_MANIFEST}; reads '$LOXILB_INGRESS_FEATURES')"
 openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=loxilb-ingress" \
   -keyout "$WORK/ingress.key" -out "$WORK/ingress.crt" >/dev/null 2>&1 || die "loxilb-ingress certificate"
 kubectl -n kube-system create secret generic loxilb-ssl --from-file=server.crt="$WORK/ingress.crt" \
@@ -139,7 +139,8 @@ else
   git -C "$REPO" show "$KLB_REV:manifest/gateway-api/loxilb-ingress-deploy.yml"
 fi |
   sed -e "s|image: \"ghcr.io/loxilb-io/loxilb-ingress:latest\"|image: \"$LOXILB_INGRESS_IMAGE\"|" \
-      -e 's|imagePullPolicy: Always|imagePullPolicy: IfNotPresent|' > "$WORK/loxilb-ingress.yaml" || die "loxilb-ingress manifest"
+      -e 's|imagePullPolicy: Always|imagePullPolicy: IfNotPresent|' \
+      -e "s|loxilb.io/ingress-features: \"forwarded-for\"|loxilb.io/ingress-features: \"$LOXILB_INGRESS_FEATURES\"|" > "$WORK/loxilb-ingress.yaml" || die "loxilb-ingress manifest"
 kubectl apply -f "$WORK/loxilb-ingress.yaml" >/dev/null || die "loxilb-ingress"
 kubectl -n kube-system rollout status ds/loxilb-ingress --timeout=180s >/dev/null || die "loxilb-ingress rollout"
 

@@ -40,6 +40,11 @@ LOXILB_INGRESS_IMAGE="${LOXILB_INGRESS_IMAGE:-ghcr.io/loxilb-io/loxilb-ingress:l
 # loxilb-ingress's manifest, when not this repository's at KLB_REV: one from a
 # loxilb-ingress checkout, to go with an image built from it.
 LOXILB_INGRESS_MANIFEST="${LOXILB_INGRESS_MANIFEST:-}"
+# What the manifest's pod template says the image reads of an Ingress's
+# annotations (loxilb.io/ingress-features), which kube-loxilb goes by. Unset,
+# it is as the manifest has it; LOXILB_INGRESS_FEATURES= (empty) is for an
+# image that does not read loxilb.io/forwarded-for, one built before 2026-12-15.
+LOXILB_INGRESS_FEATURES="${LOXILB_INGRESS_FEATURES-forwarded-for}"
 PG_IMAGE="${PG_IMAGE:-postgres:18.6}"
 
 # The gateways' API-key store. A gateway without one answers every request a

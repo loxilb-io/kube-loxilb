@@ -125,6 +125,12 @@ spec:
         # and HTTPS paths left out for the client certificate setting of port 443 as
         # loxilb.io/client-cert-conflict.<Pod name> annotations.
         loxilb.io/programmed-report: "v1"
+      annotations:
+        # What this build reads of an Ingress's annotations beyond the ones every build does,
+        # names separated by commas: forwarded-for is loxilb.io/forwarded-for. kube-loxilb asks
+        # for a feature only while every loxilb-ingress Pod lists it. Take a name out when
+        # running an image that does not read it.
+        loxilb.io/ingress-features: "forwarded-for"
     spec:
       serviceAccountName: loxilb-ingress
       containers:
