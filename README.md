@@ -150,6 +150,8 @@ kube-loxilb checks that the annotation parses and nothing more. Whether a cipher
 | <b>loxilb.io/backend-ca-cert-id</b> | Names a CA certificate <b>already registered in loxilb</b>. Distinct from the Secret-mounted `loxilb.io/mtls-backend-ca-secret`: separate mechanism, separate dataplane slot, and the two do not collide. |
 | <b>loxilb.io/backend-client-cert-id</b> | The same for the client certificate. |
 
+<b>One value per listener.</b> The connection limit and the three timeouts belong to a listener -- address, port and protocol -- and not to a rule: loxilb keeps one of each for all the fullproxy rules there, and a build that checks it refuses a rule declaring another. Services share a listener when several InferencePools are served through one Gateway listener. kube-loxilb settles it before a rule is sent: the values of the oldest fullproxy Service on the listener hold -- for a Service generated from an InferencePool, the pool's age counts -- and a Service declaring another is not programmed, and has its rules taken back, until they agree. It gets a `ListenerSettingConflict` event naming the annotation and both values. The values are compared as they are sent: an annotation left out and `"0"` are the same, and so is a `timeout-tcp-inspect` of `"10000"`.
+
 Example:
 
 ```yaml

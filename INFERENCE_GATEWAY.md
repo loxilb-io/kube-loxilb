@@ -321,7 +321,11 @@ each. Their Services share the listener's address and port, and the gateway tell
 by model, the host and path being the same for all of them. The address and port stay allocated until
 the last of these Services goes. Two pools serving the same model, or two naming none, would make one
 rule: the older pool is served, and the other waits with a `ListenerRouteConflict` event until one of
-them changes or goes.
+them changes or goes. The pools also share what the gateway keeps one of for a listener: the
+credential policy ([Credential annotations](#credential-annotations)), and the connection limit and
+timeouts ([Gateway-only service settings](README.md#gateway-only-service-annotations)). The oldest
+pool's hold, and a pool declaring another waits with a `ListenerAuthConflict` or
+`ListenerSettingConflict` event until they agree.
 
 **One Service per listener.** A pool reachable through several Gateway listeners gets one Service per
 listener, named `<pool>-inference-<gateway namespace>-<gateway>-<listener>`; long names are truncated
@@ -586,7 +590,8 @@ If the file is missing, loxilb logs `kv-router: tokenizer not available` once an
 Everything kube-loxilb refuses, downgrades or is told by loxilb lands on the object as an event, so
 `kubectl describe` is the first place to look. On a Service generated from an InferencePool, the
 warnings about the pool's own configuration - `InvalidInferenceConfig`, `FlowControlIgnored`, `AuthNotSupported`,
-`ListenerAuthConflict`, `ListenerRouteConflict`, `ProfileNotFound`, `ProfileNotProgrammed`, `LoxiLBRejected` - are repeated on
+`ListenerAuthConflict`, `ListenerSettingConflict`, `ListenerRouteConflict`, `ProfileNotFound`, `ProfileNotProgrammed`,
+`LoxiLBRejected` - are repeated on
 the pool, naming the Service. A `JWTAuthProfile` carries its own, listed last.
 
 | Reason | Type | Meaning |
@@ -598,6 +603,7 @@ the pool, naming the Service. A `JWTAuthProfile` carries its own, listed last.
 | `ProfileNotFound` | Warning | The rule names a JWT auth profile that has no `JWTAuthProfile`. It is sent nowhere until one is created. |
 | `ProfileNotProgrammed` | Warning | The JWT auth profile is not on that loxilb instance yet. The rule goes there once it is. |
 | `ListenerAuthConflict` | Warning | The Service shares a listener with an older one that declares another `api-key-auth` or `jwt-auth-profile`. It is not served there until they agree. |
+| `ListenerSettingConflict` | Warning | The Service shares a listener with an older one that declares another `connection-limit`, `timeout-member-connect`, `timeout-member-data` or `timeout-tcp-inspect`. It is not served there until they agree. Names the annotation and both values. |
 | `ListenerRouteConflict` | Warning | The Service of an InferencePool shares a listener with an older pool's that serves the same model (or, like it, none): the gateway would hold one rule for both. It is not served there until one of them changes or goes. |
 | `AuthNotSupported` | Warning | The rule declares `api-key-auth` and a gateway instance does not list the matching version features, or stores the rule without the policy when it is read back. The rule is refused, or removed, there rather than served unauthenticated. |
 | `FlowControlIgnored` | Warning | `fc-*` annotations on a Service that is not an AI-gateway service, where loxilb never consults them. They are not sent; names them. |

@@ -426,10 +426,57 @@ expect "qwen3-open2 served with one" 30 answers "$OPEN_TOKEN" qwen3-open2 200
 policy_change "/" loxilb.io/api-key-auth- loxilb.io/jwt-auth-profile-
 expect "qwen3-open served without a token" 30 answers "" qwen3-open 200
 expect "qwen3-open2 served without a token" 30 answers "" qwen3-open2 200
+save_log a11
+
+echo "=== A11b. a connection limit on one listener: the older pool's holds ==="
+# The gateway keeps one connection limit and one of each timeout for a
+# listener, and one that checks it refuses a rule declaring another. kube-loxilb
+# settles it before a rule is sent, so this goes the same way on a gateway
+# that would have taken the rule.
+event_says() { # <kind> <name> <reason> <text> - an event of that reason says it
+  kubectl get events -A -o json 2>/dev/null | jq -e --arg k "$1" --arg n "$2" --arg r "$3" --arg t "$4" \
+    '[.items[] | select(.involvedObject.kind==$k and .involvedObject.name==$n and .reason==$r
+      and (.message|contains($t)))] | length > 0' >/dev/null
+}
+# pools_limit <rest> - "rule=connectionLimit" for both pools' rules
+pools_limit() {
+  rules_on "$1" | jq -r --arg a "llm_$OPEN_SVC" --arg b "llm_$OPEN2_SVC" '[.lbAttr[]? | .serviceArguments
+    | select((.name|startswith($a)) or (.name|startswith($b)))
+    | "\(.name|split(":")[0])=\(.connectionLimit // "")"] | sort | join(",")'
+}
+both_limits() { # <connectionLimit> - on both pools' rules, on both peers
+  local want="llm_$OPEN_SVC=$1,llm_$OPEN2_SVC=$1"
+  [[ "$(pools_limit "$R1")" == "$want" && "$(pools_limit "$R2")" == "$want" ]]
+}
+open2_gone() { no_rule "$R1" "$OPEN2_SVC" && no_rule "$R2" "$OPEN2_SVC"; }
+limit_since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+kubectl -n llm annotate inferencepool vllm-open2 loxilb.io/connection-limit=100 --overwrite >/dev/null
+expect "ListenerSettingConflict on the younger pool" 60 has_event InferencePool vllm-open2 ListenerSettingConflict
+event_says InferencePool vllm-open2 ListenerSettingConflict "loxilb.io/connection-limit (unset there, 100 here)" &&
+  ok "naming the annotation and both values" || bad "naming the annotation and both values"
+expect "its rule taken back, from both peers" 60 open2_gone
+check "the older pool's rule stays as it was" "$(pools_limit "$R1")" "llm_$OPEN_SVC="
+check "and is served" "$(ask "" qwen3-open)" 200
+unserved="$(ask "" qwen3-open2)"
+[[ "$unserved" != 200 ]] && ok "the younger pool's model is not served ($unserved)" ||
+  bad "the younger pool's model is not served" "200"
+
+kubectl -n llm annotate inferencepool vllm-open loxilb.io/connection-limit=100 --overwrite >/dev/null
+expect "once the older pool declares it too, all four rules carry the limit" 60 both_limits 100
+expect "qwen3-open served" 30 answers "" qwen3-open 200
+expect "qwen3-open2 served again" 30 answers "" qwen3-open2 200
+
+# Both pools drop it in one command. As with a policy, a rule the gateway
+# refuses while the other pool's still declares the old value is waited out.
+kubectl -n llm annotate inferencepool vllm-open vllm-open2 loxilb.io/connection-limit- >/dev/null
+expect "both pools drop the limit: all four rules without one" 60 both_limits ""
+expect "qwen3-open served" 30 answers "" qwen3-open 200
+expect "qwen3-open2 served" 30 answers "" qwen3-open2 200
+check "no LoxiLBRejected on either pool in all of this" "$(rejected_since "$limit_since")" 0
 kubectl delete -f "$FIX/inferencepool-open2.yaml" >/dev/null
 kubectl delete jwtauthprofile kc --wait=false >/dev/null
 expect "JWTAuthProfile deleted again" 90 profile_gone
-save_log a11
+save_log a11b
 
 echo "=== A12. cleanup ==="
 kubectl delete -f "$FIX/inferencepool-open.yaml" >/dev/null
