@@ -252,6 +252,16 @@ func NewHTTPRouteManager(
 			DeleteFunc: manager.loxilbIngressPodCameOrWent,
 		},
 	})
+	// The pods list what loxilb-ingress reads of an Ingress's annotations,
+	// which decides whether forwarded-for is asked of it (forwarded_for.go).
+	podInformer.Informer().AddEventHandler(cache.FilteringResourceEventHandler{
+		FilterFunc: isLoxilbIngressPod,
+		Handler: cache.ResourceEventHandlerFuncs{
+			AddFunc:    func(cur interface{}) { manager.loxilbIngressFeaturesChanged(nil, cur) },
+			UpdateFunc: manager.loxilbIngressFeaturesChanged,
+			DeleteFunc: func(old interface{}) { manager.loxilbIngressFeaturesChanged(nil, old) },
+		},
+	})
 
 	return manager
 }
@@ -422,7 +432,9 @@ func routeOf(obj interface{}) *v1.HTTPRoute {
 func (h *HTTPRouteManager) gatewayUpdated(old, cur interface{}) {
 	oldGw, okOld := old.(*v1.Gateway)
 	curGw, okCur := cur.(*v1.Gateway)
-	if okOld && okCur && oldGw.Generation == curGw.Generation {
+	// Asking for forwarded-for is an annotation, which changes no generation.
+	if okOld && okCur && oldGw.Generation == curGw.Generation &&
+		asksForwardedFor(oldGw.Annotations) == asksForwardedFor(curGw.Annotations) {
 		return
 	}
 	h.enqueueGatewayRoutes(cur)
@@ -960,6 +972,9 @@ func (h *HTTPRouteManager) routeIngresses(httpRoute *v1.HTTPRoute) ([]*netv1.Ing
 				// not at all. What the direct rules leave out of the route
 				// is said in its status.
 				served, why := h.directOutcome(gateway, la.Listener.Port, types.NamespacedName{Namespace: httpRoute.Namespace, Name: httpRoute.Name})
+				if note := forwardedForNotDirect(gateway, httpRoute); served && note != "" {
+					why = append(slices.Clone(why), note)
+				}
 				switch {
 				case len(why) == 0:
 				case served:
@@ -1220,6 +1235,9 @@ func (h *HTTPRouteManager) ingressFor(httpRoute *v1.HTTPRoute, gateway *v1.Gatew
 		notes = append(notes, fmt.Sprintf("annotations %s are not carried to its Ingress %s/%s", strings.Join(left, ", "), newIngress.Namespace, newIngress.Name))
 	}
 	newIngress.Annotations = carried
+	if note := h.writeForwardedFor(gateway, newIngress.Annotations); note != "" {
+		notes = append(notes, note)
+	}
 	newIngress.Annotations["gateway-api-controller"] = h.gatewayProvider
 	newIngress.Annotations["parent-gateway"] = gateway.Name
 	newIngress.Annotations["parent-gateway-namespace"] = gateway.Namespace
