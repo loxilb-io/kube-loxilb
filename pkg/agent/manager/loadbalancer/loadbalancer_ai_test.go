@@ -78,6 +78,10 @@ type fakeLoxiLB struct {
 	// jwt_auth_profile than a stored rule on its address, port and protocol,
 	// as the gateway does.
 	onePolicyPerListener bool
+	// oneRulePerKey refuses a rule whose key a stored rule with another id
+	// holds, with the 409 a POST of a rule already there gets, as the gateway
+	// does: it keeps one rule for a key, and does not change its mode.
+	oneRulePerKey bool
 
 	mu     sync.Mutex
 	bodies []string
@@ -162,6 +166,36 @@ func (f *fakeLoxiLB) dropRules(u *url.URL) {
 			delete(f.rules, id)
 		}
 	}
+}
+
+// keyOf - what the gateway keys a rule by, of a rule as POSTed or stored.
+func keyOf(rule map[string]any) string {
+	field := func(name string) string {
+		s, _ := rule[name].(string)
+		return s
+	}
+	mode := field("path_match_mode")
+	if mode == "disabled" {
+		mode = ""
+	}
+	return strings.Join([]string{fmt.Sprint(rule["externalIP"]), fmt.Sprint(rule["port"]), fmt.Sprint(rule["protocol"]),
+		strings.ToLower(field("host")), field("path_prefix"), mode, field("model_name")}, "|")
+}
+
+// keyHeld - whether a stored rule with another id has the POSTed rule's key.
+func (f *fakeLoxiLB) keyHeld(body []byte) bool {
+	var model struct {
+		Service map[string]any `json:"serviceArguments"`
+	}
+	if err := json.Unmarshal(body, &model); err != nil {
+		return false
+	}
+	for id, rule := range f.rules {
+		if id != model.Service["id"] && keyOf(rule) == keyOf(model.Service) {
+			return true
+		}
+	}
+	return false
 }
 
 // listenerPolicyConflict - whether a stored rule other than the POSTed one,
@@ -276,6 +310,9 @@ func newFakeLoxiLB(t *testing.T, product string) *fakeLoxiLB {
 			if answer.status == 0 && f.onePolicyPerListener && f.listenerPolicyConflict(body) {
 				answer = fakeAnswer{status: http.StatusBadRequest, result: "rules that share a listener share its " +
 					"credential policy, so they must declare the same api_key_auth and jwt_auth_profile"}
+			}
+			if answer.status == 0 && f.oneRulePerKey && f.keyHeld(body) {
+				answer = fakeAnswer{status: http.StatusConflict, result: "lbrule-exist error: cant modify fullproxy rule mode"}
 			}
 			if answer.status == 0 {
 				f.storeRule(body)

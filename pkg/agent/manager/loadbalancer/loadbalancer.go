@@ -1465,10 +1465,31 @@ func (m *Manager) addLoadBalancer(svc *corev1.Service) error {
 		clients := m.LoxiClients.Clients
 		errs := m.installOnPeers(clients, lbModel, m.lbCache[cacheKey].PrefLocal)
 
+		// A peer where another Service's rule holds this rule's place was
+		// not sent it (rule_holder.go). That is the rule waiting, not a failure:
+		// the peer is pending, and this Service is queued again once the
+		// other one has had its sync.
+		if holders := holdersOf(errs...); len(holders) > 0 {
+			began := false
+			for _, key := range holders {
+				if _, waited := prevWait[key]; !waited {
+					began = true
+				}
+				if _, ok := wait[key]; !ok {
+					wait[key] = prevWait[key]
+				}
+			}
+			if began {
+				klog.Infof("service %s: its rule on %s is not sent while the rule of %s holds its place; "+
+					"sent once that Service has had its sync",
+					cacheKey, GenSPKey(sp.ExternalIP, sp.Port, sp.Protocol), strings.Join(holders, ", "))
+			}
+		}
+
 		var loxilbAPIErr error
 		errCount := 0
 		for _, err := range errs {
-			if err != nil {
+			if err != nil && !isRuleHeld(err) {
 				loxilbAPIErr = err
 				errCount++
 			}
@@ -1788,6 +1809,14 @@ func (m *Manager) deleteLB(client *api.LoxiClient, lbModel api.LoadBalancerModel
 	// (hostless_rule.go); every other rule has one.
 	var rErr error
 	for _, rule := range m.rulesToDelete(client, lbModel) {
+		// Under a key another Service's rule holds there is none of this
+		// Service's to delete, and the delete would take that one
+		// (rule_holder.go).
+		if holders := m.ruleHolders(client, rule.Service.Name, keyAsNamed(client, &rule.Service)); len(holders) > 0 {
+			klog.Infof("loxilb-lb(%s): lb %v not deleted: the rule under its key is that of %s",
+				client.Host, rule, strings.Join(holders, ", "))
+			continue
+		}
 		err := client.LoadBalancer().Delete(ctx, &rule)
 		if api.IsNotFound(err) {
 			klog.V(2).Infof("loxilb-lb(%s): lb %v already absent", client.Host, rule)
@@ -1927,6 +1956,12 @@ func (m *Manager) installLB(c *api.LoxiClient, lb api.LoadBalancerModel, prefLoc
 			klog.Errorf("failed to create load-balancer(%s) :%v", c.Url, err)
 			return err
 		}
+	}
+
+	// A place another Service's rule holds on this peer is not taken from
+	// it (rule_holder.go): the rule waits.
+	if err = m.heldRule(c, &model.Service); err != nil {
+		return err
 	}
 
 	if err = c.LoadBalancer().Create(ctx, model); err != nil {
