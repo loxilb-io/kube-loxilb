@@ -138,9 +138,9 @@ kube-loxilb checks that the annotation parses and nothing more. Whether a cipher
 | Annotation | Description |
 | ---------- | ----------- |
 | <b>loxilb.io/connection-limit</b> | Ceiling on simultaneous connections across all endpoints of the service, enforced in eBPF. 0 or unset means unlimited. |
-| <b>loxilb.io/timeout-member-connect</b> | Seconds to wait for a backend connection. |
-| <b>loxilb.io/timeout-member-data</b> | Seconds a backend connection may stay idle. |
-| <b>loxilb.io/timeout-tcp-inspect</b> | Seconds allowed for TCP inspection. |
+| <b>loxilb.io/timeout-member-connect</b> | Milliseconds to wait for a backend connection. |
+| <b>loxilb.io/timeout-member-data</b> | Milliseconds a backend connection may stay idle. loxilb rounds it up to whole seconds. |
+| <b>loxilb.io/timeout-tcp-inspect</b> | Milliseconds a client has to send its request headers and, on a TLS listener, to finish its handshake. 0 or unset is loxilb's default, 10000. |
 | <b>loxilb.io/tls-ciphers</b> | OpenSSL cipher string, colon-separated -- one string, not a list. |
 | <b>loxilb.io/tls-versions</b> | Comma-separated, e.g. `"TLSv1.2,TLSv1.3"`. loxilb collapses it to a min/max range. |
 | <b>loxilb.io/alpn-protocols</b> | Comma-separated, e.g. `"h2,http/1.1"`. Advertised on both listener and pool. |
@@ -156,7 +156,7 @@ Example:
 metadata:
   annotations:
     loxilb.io/connection-limit: "5000"
-    loxilb.io/timeout-member-data: "50"
+    loxilb.io/timeout-member-data: "50000"
     loxilb.io/tls-versions: "TLSv1.2,TLSv1.3"
     loxilb.io/alpn-protocols: "h2,http/1.1"
     loxilb.io/hsts-max-age: "31536000"

@@ -23,7 +23,7 @@ type GatewayArgs struct {
 	// all endpoints, enforced in eBPF. 0 means unlimited.
 	ConnectionLimit uint32 `json:"connectionLimit,omitempty"`
 
-	// --- member timeouts, in seconds ---
+	// --- member timeouts, in milliseconds ---
 
 	TimeoutMemberConnect uint32 `json:"timeoutMemberConnect,omitempty"`
 	TimeoutMemberData    uint32 `json:"timeoutMemberData,omitempty"`
