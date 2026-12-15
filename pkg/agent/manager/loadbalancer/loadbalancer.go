@@ -160,12 +160,18 @@ type Manager struct {
 	// is one the InferencePool manager made; see pool_trust.go.
 	poolCheck atomic.Value
 
-	// yielding - Services kept off their listeners by an older one declaring
-	// another credential policy, by cache key, to the key of that one.
+	// yielding - Services kept off their listeners by an older one they are
+	// at odds with there, by cache key, to the key of that one: it declares
+	// another credential policy or other connection settings, or serves the
+	// same model.
 	yielding map[string]string
+	// yieldingOver - what each of those is at odds with the older one on, as
+	// last reported on it.
+	yieldingOver map[string]string
 	// listenerWaits - Services the gateway refused while other Services'
-	// rules on the listener declared another credential policy, by cache key,
-	// to what they wait for; see listener_wait.go.
+	// rules on the listener declared another credential policy or other
+	// connection settings, by cache key, to what they wait for; see
+	// listener_wait.go.
 	listenerWaits map[string]listenerWait
 	// releasedPorts - the ports of a Gateway's ingress Service its direct
 	// routes serve, by cache key; see released_ports.go.
@@ -932,8 +938,9 @@ func (m *Manager) addLoadBalancer(svc *corev1.Service) error {
 	cacheKey := GenKey(svc.Namespace, svc.Name)
 	lbCacheEntry, added := m.lbCache[cacheKey]
 
-	// The gateway checks one credential policy per listener. A Service that
-	// disagrees with an older one on a shared listener is not programmed.
+	// The gateway checks one credential policy per listener, and keeps one
+	// set of connection settings for it. A Service that disagrees with an
+	// older one on a shared listener is not programmed.
 	if yields, err := m.settleListeners(svc, cacheKey); yields || err != nil {
 		return err
 	}
@@ -1499,8 +1506,9 @@ func (m *Manager) addLoadBalancer(svc *corev1.Service) error {
 		}
 
 		// Refused while other Services' rules on the listener declare
-		// another credential policy: those are waited for, and while none has
-		// had its sync since, a rule no peer took is the change on its way.
+		// another credential policy or other connection settings: those are
+		// waited for, and while none has had its sync since, a rule no peer
+		// took is the change on its way.
 		holders, waits := m.listenerHolders(cacheKey, lbModel, clients, errs)
 		onItsWay := waits && errCount >= len(clients)
 		for _, key := range holders {
@@ -1511,7 +1519,7 @@ func (m *Manager) addLoadBalancer(svc *corev1.Service) error {
 		}
 		if onItsWay {
 			klog.Infof("service %s: the gateway refused its rule on %s while the rules of %s there declare "+
-				"another credential policy; sent again once they have had their sync",
+				"another credential policy or other connection settings; sent again once they have had their sync",
 				cacheKey, GenSPKey(sp.ExternalIP, sp.Port, sp.Protocol), strings.Join(holders, ", "))
 		} else if api.IsClientError(loxilbAPIErr) {
 			// loxilb rejected the request itself. Retrying it unchanged will

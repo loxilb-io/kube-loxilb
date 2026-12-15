@@ -116,6 +116,11 @@ func (m *Manager) conflictOf(a, b *corev1.Service) string {
 	if listenerPolicyOf(a) != listenerPolicyOf(b) {
 		return ReasonListenerAuthConflict
 	}
+	sa, oka := m.listenerSettingsOf(a)
+	sb, okb := m.listenerSettingsOf(b)
+	if oka && okb && sa != sb {
+		return ReasonListenerSettingConflict
+	}
 	ra, _, oka := m.routeOf(a)
 	rb, _, okb := m.routeOf(b)
 	if oka && okb && ra == rb {
@@ -125,7 +130,8 @@ func (m *Manager) conflictOf(a, b *corev1.Service) string {
 }
 
 // declaresFullProxy - whether a Service's rules are fullproxy, the only mode
-// whose rules the gateway holds to one credential policy per listener.
+// whose rules the gateway holds to one credential policy, and to one set of
+// connection settings, per listener.
 func (m *Manager) declaresFullProxy(svc *corev1.Service) bool {
 	switch svc.Annotations[lbModeAnnotation] {
 	case "fullproxy":
@@ -179,8 +185,8 @@ type listenerVerdict struct {
 	// conflicts on; nil if none.
 	yieldTo  *corev1.Service
 	listener listenerKey
-	// reason - what the conflict is: ReasonListenerAuthConflict or
-	// ReasonListenerRouteConflict.
+	// reason - what the conflict is: ReasonListenerAuthConflict,
+	// ReasonListenerSettingConflict or ReasonListenerRouteConflict.
 	reason string
 	// outranks - the younger Services that conflict with this one on a
 	// listener where this one holds.
@@ -191,10 +197,12 @@ type listenerVerdict struct {
 // listeners.
 //
 // On each listener the policy of the oldest fullproxy Service holds; a
-// Service declaring another one yields. Of the pools on a listener that serve
-// the same model, the oldest is served and the others yield. This follows
-// what the Services declare, not what is installed, so neither the order the
-// cache filled in after a restart nor the order rules reached loxilb decides.
+// Service declaring another one yields. So do its connection settings
+// (listenerSettings), a Service whose own cannot be read being left out. Of
+// the pools on a listener that serve the same model, the oldest is served and
+// the others yield. This follows what the Services declare, not what is
+// installed, so neither the order the cache filled in after a restart nor the
+// order rules reached loxilb decides.
 func (m *Manager) judgeListeners(svc *corev1.Service) listenerVerdict {
 	var verdict listenerVerdict
 	if !m.declaresFullProxy(svc) || m.serviceLister == nil {
@@ -206,14 +214,18 @@ func (m *Manager) judgeListeners(svc *corev1.Service) listenerVerdict {
 		return verdict
 	}
 	policy := listenerPolicyOf(svc)
+	settings, declared := m.listenerSettingsOf(svc)
 
 	all, err := m.serviceLister.List(labels.Everything())
 	if err != nil {
 		return verdict
 	}
 
-	// The oldest fullproxy Service on each of this one's listeners.
+	// The oldest fullproxy Service on each of this one's listeners, and the
+	// oldest of those whose connection settings can be read.
 	oldest := map[listenerKey]*corev1.Service{}
+	oldestSet := map[listenerKey]*corev1.Service{}
+	settingsOf := map[*corev1.Service]listenerSettings{}
 	var rivals []*corev1.Service
 	rivalOn := map[*corev1.Service][]listenerKey{}
 	for _, other := range all {
@@ -223,6 +235,7 @@ func (m *Manager) judgeListeners(svc *corev1.Service) listenerVerdict {
 		if other.DeletionTimestamp != nil || !m.handledHere(other) || !m.declaresFullProxy(other) || m.refusedHere(other) {
 			continue
 		}
+		otherSettings, otherDeclared := m.listenerSettingsOf(other)
 		for l := range m.listenersOf(other) {
 			if !mine[l] {
 				continue
@@ -231,9 +244,18 @@ func (m *Manager) judgeListeners(svc *corev1.Service) listenerVerdict {
 			if cur, ok := oldest[l]; !ok || m.olderThan(other, cur) {
 				oldest[l] = other
 			}
+			if !otherDeclared {
+				continue
+			}
+			if cur, ok := oldestSet[l]; !ok || m.olderThan(other, cur) {
+				oldestSet[l] = other
+			}
 		}
 		if len(rivalOn[other]) > 0 {
 			rivals = append(rivals, other)
+			if otherDeclared {
+				settingsOf[other] = otherSettings
+			}
 		}
 	}
 
@@ -245,6 +267,13 @@ func (m *Manager) judgeListeners(svc *corev1.Service) listenerVerdict {
 	for l, first := range oldest {
 		if m.olderThan(first, svc) && listenerPolicyOf(first) != policy {
 			yield(first, l, ReasonListenerAuthConflict)
+		}
+	}
+	// After the policy, so that a Service at odds with the same older one on
+	// both is told of the policy.
+	for l, first := range oldestSet {
+		if declared && m.olderThan(first, svc) && settingsOf[first] != settings {
+			yield(first, l, ReasonListenerSettingConflict)
 		}
 	}
 	// The same model is a conflict with any older pool on the listener, not
@@ -260,13 +289,20 @@ func (m *Manager) judgeListeners(svc *corev1.Service) listenerVerdict {
 	}
 
 	// This one holds wherever it conflicts with a rival - it is the oldest
-	// where the policies differ, and older than a rival serving its model -
-	// so the rival yields there.
+	// where the policies or the connection settings differ, and older than a
+	// rival serving its model - so the rival yields there.
 	for _, other := range rivals {
 		switch m.conflictOf(svc, other) {
 		case ReasonListenerAuthConflict:
 			for _, l := range rivalOn[other] {
 				if first, ok := oldest[l]; !ok || m.olderThan(svc, first) {
+					verdict.outranks = append(verdict.outranks, other)
+					break
+				}
+			}
+		case ReasonListenerSettingConflict:
+			for _, l := range rivalOn[other] {
+				if first, ok := oldestSet[l]; !ok || m.olderThan(svc, first) {
 					verdict.outranks = append(verdict.outranks, other)
 					break
 				}
@@ -286,8 +322,9 @@ func (m *Manager) judgeListeners(svc *corev1.Service) listenerVerdict {
 //
 // A yielding Service is not sent to any peer, and what it already has on
 // them is deleted: the gateway would otherwise apply one of the two policies
-// to every rule on the listener, whichever was installed first, or hold one
-// rule for two pools serving the same model, whichever was sent last. Its peers are
+// to every rule on the listener, whichever was installed first, refuse the
+// rule that came second with other connection settings, or hold one rule for
+// two pools serving the same model, whichever was sent last. Its peers are
 // held, so the retry of a later sync puts the rules back once nothing on the
 // listener disagrees. Services it outranks that have not yielded yet, and
 // Services that yielded to it but no longer disagree, are queued to be
@@ -298,11 +335,15 @@ func (m *Manager) settleListeners(svc *corev1.Service, cacheKey string) (bool, e
 	if m.yielding == nil {
 		m.yielding = map[string]string{}
 	}
+	if m.yieldingOver == nil {
+		m.yieldingOver = map[string]string{}
+	}
 
 	if verdict.yieldTo == nil {
 		if rival, was := m.yielding[cacheKey]; was {
 			klog.Infof("service %s: no longer yields its listeners to %s", cacheKey, rival)
 			delete(m.yielding, cacheKey)
+			delete(m.yieldingOver, cacheKey)
 		}
 		outranked := map[string]bool{}
 		for _, other := range verdict.outranks {
@@ -321,21 +362,31 @@ func (m *Manager) settleListeners(svc *corev1.Service, cacheKey string) (bool, e
 	}
 
 	rivalKey := GenKey(verdict.yieldTo.Namespace, verdict.yieldTo.Name)
-	cause := ErrListenerAuthConflict
-	if verdict.reason == ReasonListenerRouteConflict {
+	// over - what the two are at odds on. Said again when it changes with the
+	// rival unchanged: a Service that came to agree on the policy and still
+	// declares another timeout is not left with the event about the policy.
+	cause, over := ErrListenerAuthConflict, verdict.reason
+	message := fmt.Sprintf("listener %s is shared with Service %s, which is older and declares another "+
+		"api_key_auth or jwt_auth_profile; the gateway checks one policy for every rule on a listener, "+
+		"so this Service is not served there until the two agree", verdict.listener, rivalKey)
+	switch verdict.reason {
+	case ReasonListenerSettingConflict:
+		cause = ErrListenerSettingConflict
+		apart := m.settingsApart(verdict.yieldTo, svc)
+		over += " " + apart
+		message = fmt.Sprintf("listener %s is shared with Service %s, which is older and declares another %s; "+
+			"the gateway keeps one connection limit and one of each timeout for every rule on a listener, "+
+			"so this Service is not served there until the two agree", verdict.listener, rivalKey, apart)
+	case ReasonListenerRouteConflict:
 		cause = ErrListenerRouteConflict
+		_, what, _ := m.routeOf(svc)
+		over += " " + what
+		message = fmt.Sprintf("listener %s is shared with Service %s, which is older and %s; the gateway "+
+			"would hold one rule for both, so this Service is not served there until one of them changes "+
+			"or goes", verdict.listener, rivalKey, what)
 	}
-	if m.yielding[cacheKey] != rivalKey {
-		m.yielding[cacheKey] = rivalKey
-		message := fmt.Sprintf("listener %s is shared with Service %s, which is older and declares another "+
-			"api_key_auth or jwt_auth_profile; the gateway checks one policy for every rule on a listener, "+
-			"so this Service is not served there until the two agree", verdict.listener, rivalKey)
-		if verdict.reason == ReasonListenerRouteConflict {
-			_, what, _ := m.routeOf(svc)
-			message = fmt.Sprintf("listener %s is shared with Service %s, which is older and %s; the gateway "+
-				"would hold one rule for both, so this Service is not served there until one of them changes "+
-				"or goes", verdict.listener, rivalKey, what)
-		}
+	if m.yielding[cacheKey] != rivalKey || m.yieldingOver[cacheKey] != over {
+		m.yielding[cacheKey], m.yieldingOver[cacheKey] = rivalKey, over
 		klog.Errorf("service %s: %s", cacheKey, message)
 		m.recordServiceWarning(svc, verdict.reason, message)
 	}
@@ -383,6 +434,7 @@ func hasInstalledPeer(entry *LbCacheEntry) bool {
 // again.
 func (m *Manager) releaseYielders(cacheKey string) {
 	delete(m.yielding, cacheKey)
+	delete(m.yieldingOver, cacheKey)
 	for key, rival := range m.yielding {
 		if rival == cacheKey {
 			m.queueKey(key)

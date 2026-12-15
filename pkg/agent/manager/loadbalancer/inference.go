@@ -908,6 +908,10 @@ const (
 	// ReasonListenerAuthConflict - the Service shares a listener with an older
 	// one that declares another credential policy, and is not served there.
 	ReasonListenerAuthConflict = "ListenerAuthConflict"
+	// ReasonListenerSettingConflict - the Service shares a listener with an
+	// older one that declares another connection limit or timeout, and is not
+	// served there.
+	ReasonListenerSettingConflict = "ListenerSettingConflict"
 	// ReasonListenerRouteConflict - the Service is generated from an
 	// InferencePool and shares a listener with an older pool serving the same
 	// model, and is not served there.

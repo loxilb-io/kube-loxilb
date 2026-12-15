@@ -3,6 +3,7 @@ package loadbalancer
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sort"
 	"strings"
 	"testing"
@@ -223,5 +224,123 @@ func TestAServedServiceWaitsForNothing(t *testing.T) {
 	}
 	if n := m.queue.Len(); n != 0 {
 		t.Errorf("%d Services queued by b's sync, want none", n)
+	}
+}
+
+// limiting - the Service with a connection limit, as the InferencePool manager
+// writes it from the pool's annotation.
+func limiting(t *testing.T, indexer cache.Indexer, svc *corev1.Service, limit string) {
+	t.Helper()
+	svc = svc.DeepCopy()
+	svc.Annotations[connectionLimitAnnotation] = limit
+	if err := indexer.Update(svc); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// limitsOn - the rules the gateway holds, as model=connectionLimit.
+func limitsOn(gw *fakeLoxiLB) string {
+	gw.mu.Lock()
+	defer gw.mu.Unlock()
+	var out []string
+	for _, rule := range gw.rules {
+		limit, ok := rule["connectionLimit"]
+		if !ok {
+			limit = "<nil>"
+		}
+		out = append(out, fmt.Sprintf("%s=%v", rule["model_name"], limit))
+	}
+	sort.Strings(out)
+	return strings.Join(out, ",")
+}
+
+// eventsOf - the events with reason recorded since the last call.
+func eventsOf(m *Manager, reason string) []string {
+	var out []string
+	for _, e := range drainEvents(m.eventRecorder.(*record.FakeRecorder)) {
+		if strings.Contains(e, reason) {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// Both pools on a listener take a connection limit, one Service at a time, on
+// a gateway that keeps one limit for a listener. As with a credential policy:
+// the older pool's rule is refused while the younger one's still declares
+// none, and is sent again as soon as the younger one has yielded and taken
+// its rule off, with no refusal reported. The younger pool is told why it is
+// not served, and is served again once it declares the same limit.
+func TestAConnectionSettingChangeOnASharedListenerIsSentAgainOnceTheOthersHaveHadTheirSync(t *testing.T) {
+	m, gw, indexer, a, b := sharedListenerHarness(t)
+	gw.mu.Lock()
+	gw.oneSettingPerListener = true
+	gw.mu.Unlock()
+	next := func(what string) {
+		t.Helper()
+		if n := m.queue.Len(); n != 1 {
+			t.Fatalf("%s: %d Services due, want 1", what, n)
+		}
+		m.processNextWorkItem()
+	}
+
+	limiting(t, indexer, a, "100")
+	m.queue.Add(LbCacheKey{Namespace: "llm", Name: a.Name})
+	next("a's Service changed")
+	if got := limitsOn(gw); got != "llama=<nil>" {
+		t.Errorf("after a's sync the gateway holds %s, want b's rule alone", got)
+	}
+	if e := rejections(m); len(e) != 0 {
+		t.Errorf("the refusal of a's rule was reported: %v", e)
+	}
+
+	next("b queued, outranked by a") // b, not changed yet, yields and takes its rule off
+	if e := eventsOf(m, ReasonListenerSettingConflict); len(e) != 1 ||
+		!strings.Contains(e[0], "loxilb.io/connection-limit (100 there, unset here)") {
+		t.Errorf("b's events = %v, want one %s with both values", e, ReasonListenerSettingConflict)
+	}
+	next("a waits for b")
+	if got := limitsOn(gw); got != "qwen=100" {
+		t.Errorf("after b yielded the gateway holds %s, want a's rule with its limit", got)
+	}
+
+	limiting(t, indexer, b, "100")
+	m.queue.Add(LbCacheKey{Namespace: "llm", Name: b.Name})
+	next("b's Service changed")
+	if got := limitsOn(gw); got != "llama=100,qwen=100" {
+		t.Errorf("the gateway holds %s, want both pools with the limit", got)
+	}
+	if e := rejections(m); len(e) != 0 {
+		t.Errorf("rejections reported: %v", e)
+	}
+	if len(m.listenerWaits) != 0 {
+		t.Errorf("waits left: %v", m.listenerWaits)
+	}
+}
+
+// A younger pool created with another connection limit than the listener's
+// is never sent: the gateway is not asked, so nothing of it is refused there,
+// and the pools already served stay as they are.
+func TestAPoolWithOtherConnectionSettingsIsNotSent(t *testing.T) {
+	m, gw, indexer, _, b := sharedListenerHarness(t)
+	gw.mu.Lock()
+	gw.oneSettingPerListener = true
+	gw.mu.Unlock()
+	before := posts(gw)
+
+	limiting(t, indexer, b, "100")
+	if err := m.syncLoadBalancer(LbCacheKey{Namespace: "llm", Name: b.Name}); err != nil {
+		t.Fatalf("sync b: %v", err)
+	}
+	if n := posts(gw) - before; n != 0 {
+		t.Errorf("b's sync sent %d rules, want none", n)
+	}
+	if got := limitsOn(gw); got != "qwen=<nil>" {
+		t.Errorf("the gateway holds %s, want a's rule alone", got)
+	}
+	events := drainEvents(m.eventRecorder.(*record.FakeRecorder))
+	if len(events) != 1 || !strings.Contains(events[0], ReasonListenerSettingConflict) ||
+		!strings.Contains(events[0], "llm/a-inference") {
+		t.Errorf("events = %v, want one %s naming the older pool's Service", events, ReasonListenerSettingConflict)
 	}
 }
