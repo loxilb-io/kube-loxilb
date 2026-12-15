@@ -69,6 +69,9 @@ ingress_ports_are() { [[ "$(kubectl -n web get svc direct-gw-ingress-service -o 
 http_ingresses_are() {
   [[ "$(kubectl -n web get ingress -o json | jq -r '[.items[] | select(.metadata.annotations["parent-listener"]=="http")] | length')" == "$1" ]]
 }
+https_ingresses_are() {
+  [[ "$(kubectl -n web get ingress -o json | jq -r '[.items[] | select(.metadata.annotations["parent-listener"]=="https")] | length')" == "$1" ]]
+}
 programmed() { [[ "$(kubectl -n web get gateway direct-gw -o json | jq -r '.status.conditions[] | select(.type=="Programmed") | .status')" == True ]]; }
 refused() { kubectl -n web get events --field-selector "involvedObject.name=$1" -o json | jq -e '.items[] | select(.reason=="GatewayRouteRefused")'; }
 manual_slice() { # <pod IPs, comma separated>
@@ -211,9 +214,15 @@ check "manual.example.com is served by the endpoints written by hand" \
 
 echo "=== D4. the ingress Service keeps HTTPS only ==="
 # It lets the HTTP port go once the rules' Services report them installed,
-# and the HTTP listener's Ingresses go after it.
+# and the HTTP listener's Ingresses go after it. The Ingresses are made a few
+# seconds after the Gateway, one at a time, which can be just now: that the
+# HTTP listener has none says they are gone only once the HTTPS listener's is
+# there, and when it is still so a moment later.
+ingresses_settled() {
+  http_ingresses_are 0 && https_ingresses_are 1 && sleep 2 && http_ingresses_are 0 && https_ingresses_are 1
+}
 poll 60 ingress_ports_are "$TLS_PORT"
-poll 60 http_ingresses_are 0
+poll 60 ingresses_settled
 ING=$(kubectl -n web get svc direct-gw-ingress-service -o json 2>/dev/null)
 check "ingress Service ports" "$(jq -r '[.spec.ports[]?.port] | sort | join(",")' <<<"$ING")" "$TLS_PORT"
 check "ingress Service controlled by direct-gw" \
