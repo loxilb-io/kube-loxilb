@@ -78,6 +78,10 @@ cp install.env.example install.env    # set VIP and DOMAIN; the rest have defaul
 than leaving it to be found. `CONFIG=<file>` names another settings file. A value in the
 environment wins over the file's.
 
+A run that failed, or was stopped, is run again with the same command: see
+[the mode](#the-stages) for how an install that stopped is told from one that is not this
+script's.
+
 What `install.sh` makes on the host is in `_install` (or `$WORK`): the CA and the certificates in
 `_install/certs`, the manifests it applied, the Corefile it replaced, and the installer's output
 in `_install/runai`. `_install` and `install.env` are not committed.
@@ -95,9 +99,10 @@ in `_install/runai`. `_install` and `install.env` are not committed.
 | `GW_NAME`, `GW_NS`, `GW_CLASS`, `GW_LBMODE` | `runai-gw`, `runai`, `loxilb-gc`, `onearm` | |
 | `TLS_MODE` | `selfsigned` | `selfsigned`: a CA and certificates are made in `CERTS`. `files`: `ca.crt` and `cp`, `cluster`, `star`, `inference` `.crt` and `.key` are in `CERTS` already |
 | `DNS_MODE` | `none` | `none`: the names are in a DNS the cluster and the clients use. `coredns`: a block that answers every name under `DNS_ZONE` with `VIP` is put in the cluster's CoreDNS |
-| `RUN_FROM` | `auto` | where the installer and the checks run: `host`, `pod`, or `auto` — the host if it resolves `DOMAIN` to `VIP` and reaches it, a pod if not |
+| `RUN_FROM` | `auto` | where the installer and the checks run: `host`, `pod`, or `auto` — the host if it resolves `DOMAIN` to `VIP` and gets an answer there, a pod if not. Nothing answers at `VIP:443` before a route of the Gateway has endpoints, so on a cluster where loxilb-ingress serves nothing yet `auto` comes to `pod` |
 | `RUNAI_NODES` | empty | nodes Run:ai is kept to, separated by spaces |
-| `GPU_OPERATOR_MODE`, `PROMETHEUS_MODE`, `KNATIVE_MODE` | `auto` | `auto`: skipped when its CRD is there, installed when not. `GPU_OPERATOR_TYPE=fake` for a cluster without GPUs |
+| `GPU_OPERATOR_MODE`, `PROMETHEUS_MODE` | `auto` | `auto`: skipped when its CRD is there, installed when not. `GPU_OPERATOR_TYPE=fake` for a cluster without GPUs |
+| `KNATIVE_MODE` | `auto` | `auto`: installed. A Knative that is there and is not the installer's stops stage 1; see [below](#the-stages) |
 | `RUNAI_VERSION`, `RUNAI_CLUSTER_NAME` | `3.0.26`, `cluster1` | |
 | `RUNAI_HOOK_CPU` | `500m` | the CPU limit of the chart's hooks; see [The installer's configuration](#the-installers-configuration) |
 | `RUNAI_STEP_TIMEOUT` | `15m` | the installer's `--step-timeout` |
@@ -106,15 +111,23 @@ in `_install/runai`. `_install` and `install.env` are not committed.
 
 | | | |
 |---|---|---|
-| 1 | check | Tools, the cluster's version, whether Run:ai is there, and for each of loxilb, kube-loxilb, loxilb-ingress, the Gateway API CRDs and the Gateway whether it is there. Changes nothing |
+| 1 | check | Tools, the cluster's version, whether Run:ai is there, and for each of loxilb, kube-loxilb, loxilb-ingress, the Gateway API CRDs and the Gateway whether it is there. Changes nothing. A lookup the cluster does not answer stops the run: it is not taken for "not there" |
 | 2 | loxilb | The Gateway API CRDs (v1.5.1), `kube-system/loxilb-lb` on the control-plane nodes, kube-loxilb, GatewayClass `loxilb-gc`, loxilb-ingress with a certificate of its own. Only what is missing: what is there is left as it is |
 | 3 | gateway | The CoreDNS block (`DNS_MODE=coredns`), the CA and the certificates (`TLS_MODE=selfsigned`), namespace `runai`, the three listeners' Secrets, the Gateway; waits until it and its listeners are accepted and programmed. Then settles where requests are sent from |
 | 4a | install | `runai-installer`: its preflight, then the install, with the configuration in `_install/runai/config.yaml` |
 | 4b | attach | An installed Run:ai from its Ingresses to the Gateway. **Not written**: the run stops here |
-| 5 | verify | The Gateway and its listeners; the routes of the Gateway accepted (the control plane's, the cluster API's, Knative's); `https://DOMAIN/` answers 200 with the certificate checked; the identity provider answers; the cluster's RunaiConfig is Available |
+| 5 | verify | The Gateway and its listeners; the routes of the Gateway accepted under it (the control plane's, the cluster API's, Knative's); `DOMAIN` resolves to `VIP` where the checks run; `https://DOMAIN/` answers 200 with the certificate checked; the identity provider answers; the cluster's RunaiConfig is Available |
 
-The mode is found by looking: `install` when the cluster has no RunaiConfig, `attach` when it
-has one. A control plane without a cluster is an install that stopped, and is gone on with.
+The mode is found by looking:
+
+| The cluster has | Mode |
+|---|---|
+| no RunaiConfig | `install`. A control plane without a cluster is an install that stopped, and is gone on with |
+| a RunaiConfig, and routes with this Gateway as their parent | `install`. Run:ai makes such routes only when its installer was given the Gateway, so this is an install of this script's, done or stopped. The installer is run again and leaves the steps that are done |
+| a RunaiConfig, and no such route | `attach` |
+
+`--mode install` runs the installer whatever is there, and warns when Run:ai is there without a
+route of this Gateway's.
 
 Things to know before a run:
 
@@ -125,12 +138,31 @@ Things to know before a run:
 - **A node loxilb runs on does not reach an onearm address of its own.** Run from such a node,
   `RUN_FROM=auto` comes to `pod`: namespace `runai-loxilb-install`, a ServiceAccount bound to
   `cluster-admin`, and a pod `runner` (`ubuntu:24.04`) on a node that is not a control plane's.
-  The installer is fetched and run there. The pod stays, for `--verify`; delete the namespace and
-  the ClusterRoleBinding `runai-loxilb-install-runner` when it is no longer wanted.
+  The installer is fetched and run there. The account is bound to `cluster-admin` only while a
+  run lasts: the ClusterRoleBinding `runai-loxilb-install-runner` and the certificates' keys in
+  the pod are removed when the run ends, however it ends, and the next run makes them again. The
+  pod stays, for `--verify`, which only sends requests from it; delete the namespace when it is
+  no longer wanted.
+- **A run that is stopped ends the installer with it**, Ctrl-C included: in a pod the installer
+  would otherwise go on by itself. A chart that was being installed at that moment is left
+  `pending-install`, and the installer of the next run refuses to go on over it, naming the
+  release. `helm uninstall <release> -n <namespace>` (for the cluster chart,
+  `helm uninstall runai-cluster -n runai`), then run again: the steps before it are left.
 - **`RUNAI_NODES`** gives the nodes Run:ai's roles (`runai-system`, `runai-gpu-worker`,
   `runai-cpu-worker`) and the two charts a node affinity that requires the system role. Two
   things the charts' values do not reach stay where the scheduler puts them:
-  `runai/runai-cluster-gpu-fractioning` and Knative's Deployments.
+  `runai/runai-cluster-gpu-fractioning` and Knative's Deployments. A node of an earlier run
+  that is no longer listed keeps the roles, and Run:ai may still use it:
+  `kubectl label node <node> node-role.kubernetes.io/runai-system- node-role.kubernetes.io/runai-gpu-worker- node-role.kubernetes.io/runai-cpu-worker-`.
+- **A Gateway `GW_NS/GW_NAME` that is there is applied again**, with `VIP` and the three
+  listeners. Stage 1 says so before anything is changed.
+- **The certificates are the first host's.** With `TLS_MODE=selfsigned`, a run from another host
+  stops in stage 1 when the listeners' Secrets are on the cluster and `CERTS` has no CA: a CA
+  made anew would change the listeners' certificates under a Run:ai that was given the first.
+  Bring `_install/certs` along. The certificates last 365 days and the CA ten years; replacing
+  them under an installed Run:ai is not something `install.sh` does.
+- **A CoreDNS block for `DNS_ZONE` with another address stops stage 1** (`DNS_MODE=coredns`,
+  after `VIP` changed): take the block out of the Corefile and run again.
 - **`--mode attach` changes the cluster up to stage 3.** The Gateway is made beside the Ingress
   controller, Run:ai is untouched, and the run stops.
 
@@ -147,19 +179,34 @@ Stage 5 prints where things are:
 There is no script that takes it off. What `install.sh` itself put there, besides Run:ai: the
 Gateway and its three Secrets, the GatewayClass, whatever of loxilb, kube-loxilb and
 loxilb-ingress stage 1 listed as deployed, the CoreDNS block (what was there before is
-`_install/Corefile.before`), the nodes' labels, and the `runner` pod's namespace and binding.
+`_install/Corefile.before`), the nodes' labels, and the `runner` pod's namespace.
 
 ### What has been run
 
-One run is on record: 2026-12-10, RKE2 v1.36.4 with two GPU nodes, Run:ai 3.0.26, `--yes` in
-`install` mode, with `DNS_MODE=coredns`, `RUN_FROM=pod` and `RUNAI_NODES`. loxilb, kube-loxilb and
-loxilb-ingress were there already. All five stages passed.
+Run:ai 3.0.26 on two clusters, `--yes` with `DNS_MODE=coredns`, the installer in a pod:
+
+| | Cluster | Run |
+|---|---|---|
+| 2026-12-10 | RKE2 v1.36.4 with two GPU nodes. loxilb, kube-loxilb and loxilb-ingress were there already | `install` mode with `RUN_FROM=pod` and `RUNAI_NODES`. All five stages passed. This run was of `install.sh` as it was first written; the others here are of it as it is |
+| 2026-12-28 | Kind v1.37.0, a control plane and two workers, no GPU. loxilb was a container beside the nodes (`LOXI_URL`); nothing of loxilb was in the cluster | From nothing, in one run: stage 2 deployed kube-loxilb and loxilb-ingress, `RUN_FROM=auto` came to `pod`, `GPU_OPERATOR_TYPE=fake`. All five stages passed in 16 minutes, and each worker has eight simulated GPUs |
+
+On the second cluster, what a run does after another:
+
+| Before the run | The run |
+|---|---|
+| A finished install | `install` mode. The installer skipped its thirteen steps and stage 5 passed, in 15 s. The charts' releases and the Gateway were as before |
+| A run stopped after the cluster chart and before Knative: a RunaiConfig that is not Available, no Knative | `install` mode. The installer skipped nine steps and installed Knative; stage 5 passed |
+| Ctrl-C in the middle of the cluster chart's install | The run ended in 2 s, the installer in the pod with it, the `cluster-admin` binding removed. The release was left `pending-install`, and the next run's installer refused it. After `helm uninstall runai-cluster -n runai` the run after that installed the chart and stage 5 passed |
+
+Also there: `--verify` by itself; a `VIP` other than the one the names resolve to fails
+`--verify`, and stops stage 1 at the CoreDNS block; a `CERTS` without the CA stops stage 1.
 
 Not run:
 
-- Stage 2 deploying loxilb, kube-loxilb or loxilb-ingress. The manifests are the repository's
-  (`manifest/gateway-api`), with the image names replaced.
+- Stage 2 deploying loxilb itself (`kube-system/loxilb-lb`). The manifest is the repository's
+  (`manifest/gateway-api`), with the image name replaced.
 - `RUN_FROM=host`, `DNS_MODE=none`, `TLS_MODE=files`.
+- `RUNAI_NODES`, since the changes of 2026-12-28.
 - `--mode attach` past stage 3, which is not written.
 
 ## Option: a Kind testbed, for internal tests
