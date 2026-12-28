@@ -5,8 +5,8 @@
 #   ./install.sh --yes            # without asking
 #   ./install.sh --check          # stage 1 only: changes nothing
 #   ./install.sh --verify         # stage 5 only
-#   ./install.sh --mode install   # Run:ai is not there: install it behind the Gateway
-#   ./install.sh --mode attach    # Run:ai is there: move it behind the Gateway (stage 4b is not written)
+#   ./install.sh --mode install   # install Run:ai behind the Gateway, or go on with an install of it
+#   ./install.sh --mode attach    # Run:ai is there behind its Ingresses: move it behind the Gateway (stage 4b is not written)
 #
 # Settings come from install.env beside this file (or $CONFIG), and from the
 # environment, which wins. VIP and DOMAIN are the two without a default.
@@ -25,7 +25,9 @@
 #   5  verify    the Gateway, the routes, the control plane through the Gateway
 #
 # A stage that finds its work done leaves it, so a run that failed is run again.
-set -u
+set -uo pipefail
+# The CA's key and the certificates' keys are written under $WORK.
+umask 077
 HERE="$(cd "$(dirname "$0")" && pwd)"
 CONFIG="${CONFIG:-$HERE/install.env}"
 # The environment wins over the file: keep what is set, then read the file's
@@ -107,7 +109,16 @@ say() { echo "### $*"; }
 note() { echo "    $*"; }
 die() { echo "!!! $*"; exit 1; }
 poll() { local i t=$1; shift; for ((i = 0; i < t; i++)); do "$@" >/dev/null 2>&1 && return 0; sleep 1; done; return 1; }
-have() { kubectl get "$@" >/dev/null 2>&1; }
+# have <kubectl get arguments> - whether it is there. An answer that is neither
+# "there" nor "not found" stops the run: taken for "not there", what is there
+# would be deployed over. kubectl get of a kind without its CRD is such an
+# answer, so the CRD is asked for first where it may not be there.
+have() {
+  local out
+  out="$(kubectl get "$@" --ignore-not-found -o name 2>"$WORK/kubectl.err")" ||
+    die "kubectl get $*: $(cat "$WORK/kubectl.err")"
+  [[ -n "$out" ]]
+}
 confirm() {
   [[ -n "$YES" ]] && return 0
   local a
@@ -115,18 +126,48 @@ confirm() {
   [[ "$a" == y || "$a" == Y ]]
 }
 
+# A condition of an earlier generation is of the Gateway as it was before it
+# was applied again. One without the field is of a kube-loxilb that does not
+# write it, and is taken as it is.
 gateway_ready() {
   kubectl -n "$GW_NS" get gateway "$GW_NAME" -o json 2>/dev/null | jq -e '
-    ([.status.conditions[]? | select(.type == "Accepted" or .type == "Programmed") | .status]
+    .metadata.generation as $g
+    | def cur: select((.observedGeneration // $g) >= $g);
+    ([.status.conditions[]? | select(.type == "Accepted" or .type == "Programmed") | cur | .status]
        | length == 2 and all(. == "True")) and
-    ([.status.listeners[]? | .conditions[]? | select(.type == "Programmed") | .status]
+    ([.status.listeners[]? | .conditions[]? | select(.type == "Programmed") | cur | .status]
        | length == 3 and all(. == "True"))' >/dev/null
+}
+# jq: whether a parentRef of the route $i is the Gateway ($gw in $ns).
+JQ_OURS='def ours($i): .name == $gw and (.namespace // $i.metadata.namespace) == $ns;'
+# gateway_routes - the routes with the Gateway as a parent, as JSON.
+gateway_routes() {
+  kubectl get httproute -A -o json 2>"$WORK/kubectl.err" | jq --arg gw "$GW_NAME" --arg ns "$GW_NS" "$JQ_OURS"'
+    [.items[] | . as $i | select(any(.spec.parentRefs[]?; ours($i)))]'
 }
 
 # ---------------------------------------------------------------- 1. check
 # Installed: the cluster's side is there. A control plane alone is an install
 # that stopped halfway, and is gone on with.
-runai_installed() { [[ -n "$(kubectl get runaiconfig -A -o name 2>/dev/null)" ]]; }
+runai_installed() { have crd runaiconfigs.run.ai && have runaiconfig -A; }
+# Behind this Gateway: Run:ai makes routes with it as their parent only when
+# its installer was given the Gateway. Such a Run:ai is this script's own
+# install, done or stopped, and the installer leaves the steps that are done.
+runai_on_gateway() {
+  local routes
+  have crd httproutes.gateway.networking.k8s.io || return 1
+  routes="$(gateway_routes)" || die "kubectl get httproute: $(cat "$WORK/kubectl.err")"
+  jq -e 'length > 0' <<<"$routes" >/dev/null
+}
+# corefile_zone <Corefile> - what it has for DNS_ZONE: nothing without a block,
+# the address a block of this script's answers with, "other" for another block.
+corefile_zone() {
+  awk -v z="$DNS_ZONE:53" '
+    $1 == z { b = 1; next }
+    b && $1 == "answer" { gsub(/"/, "", $NF); print $NF; f = 1; exit }
+    b && /^}/ { exit }
+    END { if (b && !f) print "other" }' "$1"
+}
 
 stage_check() {
   say "1. check"
@@ -143,14 +184,22 @@ stage_check() {
   ((minor >= 35 && minor <= 37)) || note "warning: Run:ai $RUNAI_VERSION lists Kubernetes 1.35 to 1.37"
 
   if [[ "$MODE" == auto ]]; then
-    if runai_installed; then MODE=attach; else MODE=install; fi
-    [[ "$MODE" != install ]] || ! have namespace runai-backend || note "a control plane without a cluster: an install that stopped is gone on with"
+    if ! runai_installed; then
+      MODE=install
+      ! have namespace runai-backend || note "a control plane without a cluster: an install that stopped is gone on with"
+    elif runai_on_gateway; then
+      MODE=install
+      note "Run:ai is here, behind this Gateway: its installer is run again and leaves the steps that are done"
+    else
+      MODE=attach
+    fi
     note "mode: $MODE (found by looking; --mode names it)"
   else
     note "mode: $MODE"
     [[ "$MODE" == install || "$MODE" == attach ]] || die "--mode is auto, install or attach"
-    [[ "$MODE" != install ]] || ! runai_installed || die "Run:ai is installed here: --mode attach"
     [[ "$MODE" != attach ]] || runai_installed || die "Run:ai is not installed here: --mode install"
+    [[ "$MODE" != install ]] || ! runai_installed || runai_on_gateway ||
+      note "warning: Run:ai is here and none of its routes is this Gateway's: the installer is run over it"
   fi
 
   # loxilb
@@ -167,9 +216,12 @@ stage_check() {
   # kube-loxilb
   if have -n kube-system deployment kube-loxilb; then
     KLB=found
-    KLB_ARGS="$(kubectl -n kube-system get deploy kube-loxilb -o jsonpath='{.spec.template.spec.containers[0].args}')"
-    note "kube-loxilb: there ($(kubectl -n kube-system get deploy kube-loxilb -o jsonpath='{.spec.template.spec.containers[0].image}')) and left as it is"
-    grep -q -- '--gatewayAPI' <<<"$KLB_ARGS" || die "kube-loxilb runs without --gatewayAPI: it would not see the Gateway"
+    local klb
+    klb="$(kubectl -n kube-system get deploy kube-loxilb -o json)" || die "kube-loxilb's Deployment"
+    note "kube-loxilb: there ($(jq -r '.spec.template.spec.containers[0].image' <<<"$klb")) and left as it is"
+    # The flag alone, or with a value Go reads as true: --gatewayAPI=false is off.
+    jq -e 'any(.spec.template.spec.containers[0].args[]?; test("^--gatewayAPI(=(1|t|T|true|TRUE|True))?$"))' <<<"$klb" >/dev/null ||
+      die "kube-loxilb runs without --gatewayAPI: it would not see the Gateway"
   else
     KLB=deploy
     [[ "$LLB" != found || -n "$LOXI_URL" ]] || LOXI_URL="http://$VIP:11111"
@@ -179,13 +231,18 @@ stage_check() {
     note "loxilb-ingress: none; deployed ($LOXILB_INGRESS_IMAGE)"
   have crd gateways.gateway.networking.k8s.io && note "Gateway API CRDs: there" ||
     note "Gateway API CRDs: none; $GWAPI_VERSION is applied"
-  if have -n "$GW_NS" gateway "$GW_NAME"; then
-    note "Gateway $GW_NS/$GW_NAME: there"
+  if have crd gateways.gateway.networking.k8s.io && have -n "$GW_NS" gateway "$GW_NAME"; then
+    note "Gateway $GW_NS/$GW_NAME: there; applied again, at $VIP:443 for $DOMAIN, *.$DOMAIN, *.$INFER_DOMAIN"
   else
     note "Gateway $GW_NS/$GW_NAME: made at $VIP:443 for $DOMAIN, *.$DOMAIN, *.$INFER_DOMAIN"
   fi
   case "$TLS_MODE" in
-    selfsigned) note "certificates: of a CA made in $CERTS" ;;
+    selfsigned)
+      # A run from another host: a CA made here would put other certificates
+      # on the listeners, under a Run:ai that was given the first CA.
+      [[ "$MODE" != install || -f "$CERTS/ca.crt" ]] || ! have -n "$GW_NS" secret runai-cluster-domain-tls-secret ||
+        die "the listeners' certificates are on the cluster and their CA is not in $CERTS: bring the certs directory of the host that made them (CERTS=), or delete the three Secrets in $GW_NS to start over"
+      note "certificates: of a CA made in $CERTS" ;;
     files)
       local f
       for f in ca.crt cp.crt cp.key cluster.crt cluster.key star.crt star.key inference.crt inference.key; do
@@ -199,7 +256,12 @@ stage_check() {
     coredns)
       COREDNS_CM="$(kubectl -n kube-system get cm -o name | grep -E '^configmap/(coredns|rke2-coredns-rke2-coredns)$' | head -1)"
       [[ -n "$COREDNS_CM" ]] || die "DNS_MODE=coredns and no CoreDNS ConfigMap is in kube-system"
-      note "names: a block for $DNS_ZONE is put in kube-system/${COREDNS_CM#*/}" ;;
+      kubectl -n kube-system get "$COREDNS_CM" -o jsonpath='{.data.Corefile}' > "$WORK/Corefile.cur" || die "the Corefile"
+      case "$(corefile_zone "$WORK/Corefile.cur")" in
+        "") note "names: a block for $DNS_ZONE is put in kube-system/${COREDNS_CM#*/}" ;;
+        "$VIP") note "names: kube-system/${COREDNS_CM#*/} answers $DNS_ZONE with $VIP already" ;;
+        *) die "kube-system/${COREDNS_CM#*/} has a block for $DNS_ZONE that does not answer with $VIP: take the block out (kubectl -n kube-system edit $COREDNS_CM) and run again" ;;
+      esac ;;
     *) die "DNS_MODE is none or coredns" ;;
   esac
 
@@ -214,7 +276,8 @@ stage_check() {
       # With skip the installer makes neither Knative's route of the Gateway
       # nor its domain, and inference is not reachable from outside.
       # One the installer put there in a run that stopped is its own.
-      ! have namespace knative-serving || have -n knative-serving knativeserving knative-serving || die "Knative is here already. The installer wires Knative to the Gateway only when it installs it (KNATIVE_MODE=install after removing this one), and with KNATIVE_MODE=skip inference stays inside the cluster. Name one."
+      ! have namespace knative-serving ||
+        { have crd knativeservings.operator.knative.dev && have -n knative-serving knativeserving knative-serving; } || die "Knative is here already. The installer wires Knative to the Gateway only when it installs it (KNATIVE_MODE=install after removing this one), and with KNATIVE_MODE=skip inference stays inside the cluster. Name one."
       KNATIVE_MODE=install
     fi
     local n
@@ -249,13 +312,15 @@ stage_loxilb() {
 
   if [[ "$KLB" == deploy ]]; then
     manifest kube-loxilb.yaml > "$WORK/kube-loxilb.src.yaml" || die "kube-loxilb manifest"
-    kubectl apply -f "$WORK/kube-loxilb.src.yaml" >/dev/null || die "kube-loxilb"
-    # The manifest's arguments are an example's. These are what a Gateway in
-    # front of Run:ai needs.
-    kubectl -n kube-system patch deploy kube-loxilb --type=json -p "$(jq -n --arg image "$KLB_IMAGE" \
-      --arg url "--loxiURL=$LOXI_URL" --arg pool "--cidrPools=$VIP_POOL" '[
-        {op: "replace", path: "/spec/template/spec/containers/0/image", value: $image},
-        {op: "replace", path: "/spec/template/spec/containers/0/args", value: [$url, $pool, "--gatewayAPI", "--v=4"]}]')" >/dev/null || die "kube-loxilb arguments"
+    # The manifest's arguments are an example's, and a kube-loxilb that came up
+    # with them would be taken, in the next run, for one that was there. What
+    # a Gateway in front of Run:ai needs is put in before anything is applied.
+    kubectl create --dry-run=client -o json -f "$WORK/kube-loxilb.src.yaml" | jq --arg image "$KLB_IMAGE" \
+      --arg url "--loxiURL=$LOXI_URL" --arg pool "--cidrPools=$VIP_POOL" '
+        def ours: if .kind == "Deployment" then
+          .spec.template.spec.containers[0] |= (.image = $image | .args = [$url, $pool, "--gatewayAPI", "--v=4"]) else . end;
+        if .kind == "List" then .items |= map(ours) else ours end' > "$WORK/kube-loxilb.json" || die "kube-loxilb manifest"
+    kubectl apply -f "$WORK/kube-loxilb.json" >/dev/null || die "kube-loxilb"
     kubectl -n kube-system rollout status deploy/kube-loxilb --timeout=180s >/dev/null || die "kube-loxilb rollout"
   fi
 
@@ -309,14 +374,34 @@ at() {
     "$@"
   fi
 }
-host_reaches() {
-  [[ "$(getent ahostsv4 "$DOMAIN" | awk 'NR==1{print $1}')" == "$VIP" ]] || return 1
-  # Any answer will do, a 404 of loxilb-ingress included: only whether a
-  # connection to the address is made and TLS ends.
-  curl -sk -o /dev/null --max-time 5 "https://$DOMAIN/"
+# resolves - DOMAIN is VIP, where requests are sent from.
+resolves() { [[ "$(at getent ahostsv4 "$DOMAIN" | awk 'NR==1{print $1}')" == "$VIP" ]]; }
+# names_settled - ten times running. Each CoreDNS pod takes up a Corefile that
+# changed in its own time, and one answer is one pod's: the next request may
+# be answered by a pod that does not know the name yet.
+names_settled() {
+  local i
+  for ((i = 0; i < 10; i++)); do resolves || return 1; done
+}
+# reaches - any answer will do, a 404 of loxilb-ingress included: only whether
+# a connection to the address is made and TLS ends.
+reaches() { at curl -sk -o /dev/null --max-time 5 "https://$DOMAIN/" 2>/dev/null; }
+host_reaches() { resolves && reaches; }
+# The pod's account is cluster-admin while the installer runs there, and the
+# certificates' keys are in the pod, only until this run ends, however it ends.
+# The installer is ended first: it outlives the kubectl that started it, and
+# would go on without its rights, beside the installer of the next run.
+# The pod stays, for --verify, which sends requests from it and no more.
+runner_done() {
+  kubectl -n "$POD_NS" exec runner -- sh -c '
+    p="$(cat /work/installer.pid 2>/dev/null)"
+    [ -z "$p" ] || ! grep -q runai-installer "/proc/$p/cmdline" 2>/dev/null || kill "$p"' >/dev/null 2>&1
+  kubectl delete clusterrolebinding "$POD_NS-runner" --ignore-not-found >/dev/null 2>&1
+  kubectl -n "$POD_NS" exec runner -- sh -c 'rm -f /work/certs/*.key' >/dev/null 2>&1
 }
 # The pod is on a node loxilb is not on, with a kubeconfig of its own account.
 runner_up() {
+  trap runner_done EXIT
   kubectl apply -f - >/dev/null <<EOF || return 1
 apiVersion: v1
 kind: Namespace
@@ -378,7 +463,8 @@ stage_gateway() {
   if [[ "$DNS_MODE" == coredns ]]; then
     local cm="${COREDNS_CM#*/}"
     kubectl -n kube-system get cm "$cm" -o jsonpath='{.data.Corefile}' > "$WORK/Corefile.cur" || die "the Corefile"
-    if ! grep -q "^$DNS_ZONE:53" "$WORK/Corefile.cur"; then
+    # A block with another address stopped stage 1.
+    if [[ -z "$(corefile_zone "$WORK/Corefile.cur")" ]]; then
       [[ -f "$WORK/Corefile.before" ]] || cp "$WORK/Corefile.cur" "$WORK/Corefile.before"
       { printf '%s:53 {\n    template IN A {\n        answer "{{ .Name }} 60 IN A %s"\n    }\n    template IN AAAA {\n        rcode NOERROR\n    }\n    errors\n}\n' "$DNS_ZONE" "$VIP"
         cat "$WORK/Corefile.cur"; } > "$WORK/Corefile.new"
@@ -461,13 +547,15 @@ EOF
   fi
   if [[ "$RUN_FROM" == pod ]]; then
     runner_up || die "the pod requests are sent from ($POD_NS/runner)"
-    [[ "$(at getent ahostsv4 "$DOMAIN" | awk 'NR==1{print $1}')" == "$VIP" ]] ||
-      die "a pod does not resolve $DOMAIN to $VIP (DNS_MODE=$DNS_MODE)"
-    at curl -sk -o /dev/null --max-time 5 "https://$DOMAIN/" || die "a pod does not reach $VIP:443"
+    poll 180 names_settled || die "a pod does not resolve $DOMAIN to $VIP (DNS_MODE=$DNS_MODE)"
   else
-    host_reaches || die "this host does not resolve $DOMAIN to $VIP or does not reach it: RUN_FROM=pod"
+    resolves || die "this host does not resolve $DOMAIN to $VIP: RUN_FROM=pod"
   fi
   note "the installer and the checks run from: $RUN_FROM"
+  # loxilb-ingress listens on 443 once a route of the Gateway has endpoints. On
+  # a cluster without one nothing answers yet, so an answer is not asked for:
+  # the installer waits for the control plane at this address.
+  reaches || note "nothing answers at $VIP:443 yet: it does once a route of the Gateway has endpoints"
 }
 
 # ------------------------------------------------------------- 4a. install
@@ -584,9 +672,8 @@ EOF
   local run=("$installer")
   if [[ "$RUN_FROM" == pod ]]; then
     kubectl -n "$POD_NS" cp "$WORK/runai/config.yaml" runner:/work/config.yaml >/dev/null || die "the configuration into the pod"
-    run=(kubectl -n "$POD_NS" exec -i runner -- /work/bin/runai-installer)
-  else
-    cp "$WORK/runai/config.yaml" "$dir/config.yaml" 2>/dev/null
+    # Under a pid that is written down, for runner_done.
+    run=(kubectl -n "$POD_NS" exec -i runner -- sh -c 'echo $$ > /work/installer.pid; exec /work/bin/runai-installer "$@"' runai-installer)
   fi
   note "preflight"
   "${run[@]}" install --config "$dir/config.yaml" --kubeconfig "$kc" --logs-dir "$dir/logs" \
@@ -596,6 +683,7 @@ EOF
   "${run[@]}" install --config "$dir/config.yaml" --kubeconfig "$kc" --logs-dir "$dir/logs" \
     --status-file "$dir/status-install.json" --step-timeout "${RUNAI_STEP_TIMEOUT:-15m}" -y > "$WORK/runai/install.out" 2>&1 ||
     { tail -40 "$WORK/runai/install.out"; die "the installer - $WORK/runai/install.out"; }
+  [[ "$RUN_FROM" != pod ]] || runner_done
 }
 
 # -------------------------------------------------------------- 4b. attach
@@ -606,12 +694,14 @@ stage_attach() {
 }
 
 # --------------------------------------------------------------- 5. verify
+# routes_ok <n> - the Gateway has n routes or more, and each is accepted, with
+# its references resolved, under the Gateway: a route's other parents say
+# nothing of this one.
 routes_ok() {
-  kubectl get httproute -A -o json | jq -e --arg gw "$GW_NAME" --arg ns "$GW_NS" '
-    [.items[] | . as $i | select(any(.spec.parentRefs[]?; .name == $gw and (.namespace // $i.metadata.namespace) == $ns))] as $r
-    | ($r | length) >= $n and
-      all($r[]; any(.status.parents[]?; ([.conditions[]? | select(.type == "Accepted" or .type == "ResolvedRefs") | .status] | length == 2 and all(. == "True"))))' \
-    --argjson n "$1" >/dev/null
+  gateway_routes | jq -e --arg gw "$GW_NAME" --arg ns "$GW_NS" --argjson n "$1" "$JQ_OURS"'
+    length >= $n and
+    all(.[]; . as $i | any(.status.parents[]?; (.parentRef | ours($i)) and
+      ([.conditions[]? | select(.type == "Accepted" or .type == "ResolvedRefs") | .status] | length == 2 and all(. == "True"))))' >/dev/null
 }
 stage_verify() {
   say "5. verify"
@@ -623,11 +713,14 @@ stage_verify() {
   bad() { echo "    FAIL  $*"; fail=1; }
   gateway_ready && ok "Gateway $GW_NS/$GW_NAME is accepted and programmed, with its three listeners" ||
     bad "Gateway $GW_NS/$GW_NAME"
+  have crd httproutes.gateway.networking.k8s.io || die "no Gateway API CRDs: nothing is installed here"
   have -n knative-serving httproute knative-serving && want=3
-  poll 300 routes_ok "$want" && ok "routes of the Gateway are accepted: $(kubectl get httproute -A -o json |
-    jq -r --arg gw "$GW_NAME" '[.items[] | select(any(.spec.parentRefs[]?; .name == $gw)) | .metadata.namespace + "/" + .metadata.name] | join(", ")')" ||
+  poll 300 routes_ok "$want" && ok "routes of the Gateway are accepted: $(gateway_routes |
+    jq -r '[.[] | .metadata.namespace + "/" + .metadata.name] | join(", ")')" ||
     bad "routes of the Gateway (kubectl get httproute -A)"
   ((want == 3)) || echo "    note  no route of Knative: inference is not reachable through the Gateway"
+  # The answers below are the Gateway's only if the name is its address.
+  resolves && ok "$DOMAIN resolves to $VIP (from $RUN_FROM)" || bad "$DOMAIN does not resolve to $VIP (from $RUN_FROM)"
   local ca=()
   if [[ "$RUN_FROM" == pod ]]; then ca=(--cacert /work/certs/ca.crt); else ca=(--cacert "$CERTS/ca.crt"); fi
   code="$(at curl -s -o /dev/null -w '%{http_code}' --max-time 15 "${ca[@]}" "https://$DOMAIN/")"
@@ -649,6 +742,7 @@ stage_verify() {
 }
 
 # -------------------------------------------------------------------- main
+case "$RUN_FROM" in auto | host | pod) ;; *) die "RUN_FROM is auto, host or pod" ;; esac
 if [[ "$ONLY" == verify ]]; then
   [[ -n "$VIP" && -n "$DOMAIN" ]] || die "VIP and DOMAIN"
   stage_verify
