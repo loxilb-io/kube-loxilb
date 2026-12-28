@@ -189,7 +189,7 @@ corefile_zone() {
 
 stage_check() {
   say "1. check"
-  local tool
+  local tool s
   for tool in kubectl jq curl openssl sha256sum; do
     command -v "$tool" >/dev/null 2>&1 || die "$tool is needed"
   done
@@ -258,10 +258,13 @@ stage_check() {
     selfsigned)
       # A run from another host, or without the CA's key: stage 3 would make a
       # CA anew, and put other certificates on the listeners, under a Run:ai
-      # that was given the first CA.
-      [[ "$MODE" != install ]] || [[ -f "$CERTS/ca.crt" && -f "$CERTS/ca.key" ]] ||
-        ! have -n "$GW_NS" secret runai-cluster-domain-tls-secret ||
-        die "the listeners' certificates are on the cluster and their CA, ca.crt with ca.key, is not in $CERTS: bring the certs directory of the host that made them (CERTS=), or delete the three Secrets in $GW_NS to start over"
+      # that was given the first CA. One Secret of the three is enough.
+      if [[ "$MODE" == install ]] && [[ ! -f "$CERTS/ca.crt" || ! -f "$CERTS/ca.key" ]]; then
+        for s in runai-cluster-domain-tls-secret runai-cluster-domain-star-tls-secret runai-cluster-inference-tls-secret; do
+          ! have -n "$GW_NS" secret "$s" ||
+            die "a listener's certificate, $GW_NS/$s, is on the cluster and its CA, ca.crt with ca.key, is not in $CERTS: bring the certs directory of the host that made them (CERTS=), or delete the three Secrets in $GW_NS to start over"
+        done
+      fi
       note "certificates: of a CA made in $CERTS" ;;
     files)
       local f
@@ -412,19 +415,24 @@ host_reaches() { resolves && reaches; }
 # The installer is ended first: it outlives the kubectl that started it, and
 # would go on without its rights, beside the installer of the next run.
 # The pod stays, for --verify, which sends requests from it and no more.
-# A binding that could not be removed is said, with how to remove it by hand.
+# A removal that was not answered is said, with how to remove the binding by
+# hand: it may be there or not.
 runner_done() {
   kubectl -n "$POD_NS" exec runner -- sh -c '
     p="$(cat /work/installer.pid 2>/dev/null)"
     [ -z "$p" ] || ! grep -q runai-installer "/proc/$p/cmdline" 2>/dev/null || kill "$p"' >/dev/null 2>&1
   kubectl delete clusterrolebinding "$POD_NS-runner" --ignore-not-found --request-timeout=20s >/dev/null 2>&1 ||
-    echo "!!! the account of $POD_NS/runner is still cluster-admin: kubectl delete clusterrolebinding $POD_NS-runner"
+    echo "!!! the account of $POD_NS/runner may still be cluster-admin: kubectl delete clusterrolebinding $POD_NS-runner"
   kubectl -n "$POD_NS" exec runner -- sh -c 'rm -f /work/certs/*.key' >/dev/null 2>&1
 }
 # The pod is on a node loxilb is not on, with a kubeconfig of its own account.
 runner_up() {
   trap runner_done EXIT
-  kubectl apply -f - >/dev/null <<EOF || return 1
+  # A pod of an earlier run is used as it is. A pod's node affinity is not
+  # changed, so one made with another RUNAI_NODES is refused here.
+  local was=""
+  ! have -n "$POD_NS" pod runner || was="the pod of an earlier run is there. If it was made with another RUNAI_NODES, it is not changed to this one: kubectl -n $POD_NS delete pod runner, and run again"
+  kubectl apply -f - >/dev/null <<EOF || { [[ -z "$was" ]] || note "$was"; return 1; }
 apiVersion: v1
 kind: Namespace
 metadata: {name: $POD_NS}
@@ -568,9 +576,7 @@ EOF
     if host_reaches; then RUN_FROM=host; else RUN_FROM=pod; fi
   fi
   if [[ "$RUN_FROM" == pod ]]; then
-    # A pod of an earlier run is used as it is, and its node affinity is not
-    # something that is changed in a pod.
-    runner_up || die "the pod requests are sent from ($POD_NS/runner). After another RUNAI_NODES, a pod of an earlier run is in the way: kubectl -n $POD_NS delete pod runner, and run again"
+    runner_up || die "the pod requests are sent from ($POD_NS/runner)"
     poll 180 names_settled || die "a pod does not resolve $DOMAIN to $VIP (DNS_MODE=$DNS_MODE)"
   else
     resolves || die "this host does not resolve $DOMAIN to $VIP: RUN_FROM=pod"

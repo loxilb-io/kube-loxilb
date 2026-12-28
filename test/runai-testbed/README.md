@@ -144,7 +144,7 @@ Things to know before a run:
   run lasts: the ClusterRoleBinding `runai-loxilb-install-runner` and the certificates' keys in
   the pod are removed when the run ends, also when it fails or is stopped, and the next run
   makes them again. They stay when the script is killed outright (`kill -9`), and when the
-  cluster does not answer at that moment: the script then says that the binding is left, and
+  cluster does not answer at that moment: the script then says that the binding may be left, and
   `kubectl delete clusterrolebinding runai-loxilb-install-runner` removes it. The pod stays,
   for `--verify`, which only sends requests from it; delete the namespace when it is no longer
   wanted.
@@ -167,8 +167,8 @@ Things to know before a run:
 - **A Gateway `GW_NS/GW_NAME` that is there is applied again**, with `VIP` and the three
   listeners. Stage 1 says so before anything is changed.
 - **The certificates are the first host's.** With `TLS_MODE=selfsigned`, a run from another host
-  stops in stage 1 when the listeners' Secrets are on the cluster and `CERTS` does not have the
-  CA, `ca.crt` with `ca.key`: a CA made anew would change the listeners' certificates under a
+  stops in stage 1 when any of the listeners' Secrets is on the cluster and `CERTS` does not have
+  the CA, `ca.crt` with `ca.key`: a CA made anew would change the listeners' certificates under a
   Run:ai that was given the first. Bring `_install/certs` along. The certificates last 365 days
   and the CA ten years; replacing them under an installed Run:ai is not something `install.sh`
   does.
@@ -235,7 +235,8 @@ Not run:
 - An install with `RUNAI_NODES`, since the changes of 2026-12-28.
 - `--mode attach` past stage 3, which is not written.
 - On a cluster: a Run:ai that is not behind the Gateway, with a route that is not Run:ai's on
-  it (the mode is `attach`); a Corefile with a block for the zone that is not this script's; a
+  it (the mode is `attach`); only the second or the third of the listeners' Secrets there,
+  without the CA's key; a Corefile with a block for the zone that is not this script's; a
   binding that cannot be removed. These were run with a `kubectl` that answers as written.
 
 ## Option: a Kind testbed, for internal tests
