@@ -138,32 +138,50 @@ gateway_ready() {
     ([.status.listeners[]? | .conditions[]? | select(.type == "Programmed") | cur | .status]
        | length == 3 and all(. == "True"))' >/dev/null
 }
-# jq: whether a parentRef of the route $i is the Gateway ($gw in $ns).
-JQ_OURS='def ours($i): .name == $gw and (.namespace // $i.metadata.namespace) == $ns;'
-# gateway_routes - the routes with the Gateway as a parent, as JSON.
+# Run:ai's routes, by the names 3.0.26 gives them: the control plane's and the
+# cluster API's, and Knative's. The Gateway may have other routes - a
+# workload's, or one that is not Run:ai's - and those say nothing of an install.
+ROUTES_BASE="runai-backend/runai-backend-httproute runai/cluster-api-httproute"
+ROUTE_KNATIVE="knative-serving/knative-serving"
+# jq: id - a route's namespace/name. ours($i) - whether a parentRef of the
+# route $i is the Gateway ($gw in $ns).
+JQ_ROUTE='def id: .metadata.namespace + "/" + .metadata.name;
+  def ours($i): .name == $gw and (.namespace // $i.metadata.namespace) == $ns;'
+# gateway_routes <names> - those of the named routes that have the Gateway as
+# a parent, as JSON.
 gateway_routes() {
-  kubectl get httproute -A -o json 2>"$WORK/kubectl.err" | jq --arg gw "$GW_NAME" --arg ns "$GW_NS" "$JQ_OURS"'
-    [.items[] | . as $i | select(any(.spec.parentRefs[]?; ours($i)))]'
+  kubectl get httproute -A -o json 2>"$WORK/kubectl.err" | jq --arg gw "$GW_NAME" --arg ns "$GW_NS" --arg names "$1" "$JQ_ROUTE"'
+    ($names | split(" ")) as $want
+    | [.items[] | . as $i | select(id as $r | any($want[]; . == $r)) | select(any(.spec.parentRefs[]?; ours($i)))]'
 }
 
 # ---------------------------------------------------------------- 1. check
 # Installed: the cluster's side is there. A control plane alone is an install
 # that stopped halfway, and is gone on with.
 runai_installed() { have crd runaiconfigs.run.ai && have runaiconfig -A; }
-# Behind this Gateway: Run:ai makes routes with it as their parent only when
-# its installer was given the Gateway. Such a Run:ai is this script's own
-# install, done or stopped, and the installer leaves the steps that are done.
+# Behind this Gateway: the control plane's route or the cluster API's has it
+# as a parent. Run:ai makes them so only when its installer was given the
+# Gateway. Such a Run:ai is this script's own install, done or stopped, and
+# the installer leaves the steps that are done.
 runai_on_gateway() {
   local routes
   have crd httproutes.gateway.networking.k8s.io || return 1
-  routes="$(gateway_routes)" || die "kubectl get httproute: $(cat "$WORK/kubectl.err")"
+  routes="$(gateway_routes "$ROUTES_BASE")" || die "kubectl get httproute: $(cat "$WORK/kubectl.err")"
   jq -e 'length > 0' <<<"$routes" >/dev/null
 }
 # corefile_zone <Corefile> - what it has for DNS_ZONE: nothing without a block,
 # the address a block of this script's answers with, "other" for another block.
+# A block is one whose first line names the zone, with or without its port,
+# among others or by itself.
 corefile_zone() {
-  awk -v z="$DNS_ZONE:53" '
-    $1 == z { b = 1; next }
+  awk -v z="$DNS_ZONE" '
+    !b && /^[^ \t#}]/ {
+      for (i = 1; i <= NF; i++) {
+        n = $i; sub(/\{$/, "", n); sub(/,$/, "", n); sub(/:53$/, "", n); sub(/\.$/, "", n)
+        if (n == z) b = 1
+      }
+      next
+    }
     b && $1 == "answer" { gsub(/"/, "", $NF); print $NF; f = 1; exit }
     b && /^}/ { exit }
     END { if (b && !f) print "other" }' "$1"
@@ -171,7 +189,7 @@ corefile_zone() {
 
 stage_check() {
   say "1. check"
-  local tool
+  local tool s
   for tool in kubectl jq curl openssl sha256sum; do
     command -v "$tool" >/dev/null 2>&1 || die "$tool is needed"
   done
@@ -238,10 +256,15 @@ stage_check() {
   fi
   case "$TLS_MODE" in
     selfsigned)
-      # A run from another host: a CA made here would put other certificates
-      # on the listeners, under a Run:ai that was given the first CA.
-      [[ "$MODE" != install || -f "$CERTS/ca.crt" ]] || ! have -n "$GW_NS" secret runai-cluster-domain-tls-secret ||
-        die "the listeners' certificates are on the cluster and their CA is not in $CERTS: bring the certs directory of the host that made them (CERTS=), or delete the three Secrets in $GW_NS to start over"
+      # A run from another host, or without the CA's key: stage 3 would make a
+      # CA anew, and put other certificates on the listeners, under a Run:ai
+      # that was given the first CA. One Secret of the three is enough.
+      if [[ "$MODE" == install ]] && [[ ! -f "$CERTS/ca.crt" || ! -f "$CERTS/ca.key" ]]; then
+        for s in runai-cluster-domain-tls-secret runai-cluster-domain-star-tls-secret runai-cluster-inference-tls-secret; do
+          ! have -n "$GW_NS" secret "$s" ||
+            die "a listener's certificate, $GW_NS/$s, is on the cluster and its CA, ca.crt with ca.key, is not in $CERTS: bring the certs directory of the host that made them (CERTS=), or delete the three Secrets in $GW_NS to start over"
+        done
+      fi
       note "certificates: of a CA made in $CERTS" ;;
     files)
       local f
@@ -392,17 +415,24 @@ host_reaches() { resolves && reaches; }
 # The installer is ended first: it outlives the kubectl that started it, and
 # would go on without its rights, beside the installer of the next run.
 # The pod stays, for --verify, which sends requests from it and no more.
+# A removal that was not answered is said, with how to remove the binding by
+# hand: it may be there or not.
 runner_done() {
   kubectl -n "$POD_NS" exec runner -- sh -c '
     p="$(cat /work/installer.pid 2>/dev/null)"
     [ -z "$p" ] || ! grep -q runai-installer "/proc/$p/cmdline" 2>/dev/null || kill "$p"' >/dev/null 2>&1
-  kubectl delete clusterrolebinding "$POD_NS-runner" --ignore-not-found >/dev/null 2>&1
+  kubectl delete clusterrolebinding "$POD_NS-runner" --ignore-not-found --request-timeout=20s >/dev/null 2>&1 ||
+    echo "!!! the account of $POD_NS/runner may still be cluster-admin: kubectl delete clusterrolebinding $POD_NS-runner"
   kubectl -n "$POD_NS" exec runner -- sh -c 'rm -f /work/certs/*.key' >/dev/null 2>&1
 }
 # The pod is on a node loxilb is not on, with a kubeconfig of its own account.
 runner_up() {
   trap runner_done EXIT
-  kubectl apply -f - >/dev/null <<EOF || return 1
+  # A pod of an earlier run is used as it is. A pod's node affinity is not
+  # changed, so one made with another RUNAI_NODES is refused here.
+  local was=""
+  ! have -n "$POD_NS" pod runner || was="the pod of an earlier run is there. If it was made with another RUNAI_NODES, it is not changed to this one: kubectl -n $POD_NS delete pod runner, and run again"
+  kubectl apply -f - >/dev/null <<EOF || { [[ -z "$was" ]] || note "$was"; return 1; }
 apiVersion: v1
 kind: Namespace
 metadata: {name: $POD_NS}
@@ -592,8 +622,8 @@ stage_install() {
     done
   else
     dir="$WORK/runai" kc="${KUBECONFIG:-$HOME/.kube/config}"
-    mkdir -p "$dir/certs"
-    cp "$CERTS"/{ca.crt,cp.crt,cp.key,cluster.crt,cluster.key} "$dir/certs/"
+    mkdir -p "$dir/certs" && cp "$CERTS"/{ca.crt,cp.crt,cp.key,cluster.crt,cluster.key} "$dir/certs/" ||
+      die "the certificates for the installer, into $dir/certs"
   fi
 
   # The chart's hooks have a CPU limit of 100m, under which their client (Go
@@ -694,18 +724,18 @@ stage_attach() {
 }
 
 # --------------------------------------------------------------- 5. verify
-# routes_ok <n> - the Gateway has n routes or more, and each is accepted, with
-# its references resolved, under the Gateway: a route's other parents say
-# nothing of this one.
+# routes_ok <names> - each of the named routes has the Gateway as a parent and
+# is accepted, with its references resolved, under it: a route's other parents
+# say nothing of this one, and the Gateway's other routes nothing of Run:ai.
 routes_ok() {
-  gateway_routes | jq -e --arg gw "$GW_NAME" --arg ns "$GW_NS" --argjson n "$1" "$JQ_OURS"'
-    length >= $n and
+  gateway_routes "$1" | jq -e --arg gw "$GW_NAME" --arg ns "$GW_NS" --arg names "$1" "$JQ_ROUTE"'
+    (($names | split(" ")) - map(id)) == [] and
     all(.[]; . as $i | any(.status.parents[]?; (.parentRef | ours($i)) and
       ([.conditions[]? | select(.type == "Accepted" or .type == "ResolvedRefs") | .status] | length == 2 and all(. == "True"))))' >/dev/null
 }
 stage_verify() {
   say "5. verify"
-  local fail=0 code want=2
+  local fail=0 code want="$ROUTES_BASE"
   if [[ "$RUN_FROM" == auto ]]; then
     if have -n "$POD_NS" pod runner; then RUN_FROM=pod; else RUN_FROM=host; fi
   fi
@@ -714,19 +744,19 @@ stage_verify() {
   gateway_ready && ok "Gateway $GW_NS/$GW_NAME is accepted and programmed, with its three listeners" ||
     bad "Gateway $GW_NS/$GW_NAME"
   have crd httproutes.gateway.networking.k8s.io || die "no Gateway API CRDs: nothing is installed here"
-  have -n knative-serving httproute knative-serving && want=3
-  poll 300 routes_ok "$want" && ok "routes of the Gateway are accepted: $(gateway_routes |
-    jq -r '[.[] | .metadata.namespace + "/" + .metadata.name] | join(", ")')" ||
-    bad "routes of the Gateway (kubectl get httproute -A)"
-  ((want == 3)) || echo "    note  no route of Knative: inference is not reachable through the Gateway"
-  # The answers below are the Gateway's only if the name is its address.
+  ! have -n "${ROUTE_KNATIVE%/*}" httproute "${ROUTE_KNATIVE#*/}" || want+=" $ROUTE_KNATIVE"
+  poll 300 routes_ok "$want" && ok "Run:ai's routes are accepted under the Gateway: ${want// /, }" ||
+    bad "Run:ai's routes under the Gateway: ${want// /, } (kubectl get httproute -A)"
+  [[ "$want" == *"$ROUTE_KNATIVE" ]] || echo "    note  no route of Knative: inference is not reachable through the Gateway"
   resolves && ok "$DOMAIN resolves to $VIP (from $RUN_FROM)" || bad "$DOMAIN does not resolve to $VIP (from $RUN_FROM)"
-  local ca=()
-  if [[ "$RUN_FROM" == pod ]]; then ca=(--cacert /work/certs/ca.crt); else ca=(--cacert "$CERTS/ca.crt"); fi
-  code="$(at curl -s -o /dev/null -w '%{http_code}' --max-time 15 "${ca[@]}" "https://$DOMAIN/")"
-  [[ "$code" == 200 ]] && ok "https://$DOMAIN/ answers 200 through the Gateway, its certificate checked (from $RUN_FROM)" ||
-    bad "https://$DOMAIN/ answered '$code' (from $RUN_FROM)"
-  code="$(at curl -s -o /dev/null -w '%{http_code}' --max-time 15 "${ca[@]}" "https://$DOMAIN/auth/realms/runai/.well-known/openid-configuration")"
+  # Sent to the Gateway's address whatever the name resolves to, and not
+  # through a proxy: the name has its own line, above.
+  local to=(--resolve "$DOMAIN:443:$VIP" --noproxy '*')
+  if [[ "$RUN_FROM" == pod ]]; then to+=(--cacert /work/certs/ca.crt); else to+=(--cacert "$CERTS/ca.crt"); fi
+  code="$(at curl -s -o /dev/null -w '%{http_code}' --max-time 15 "${to[@]}" "https://$DOMAIN/")"
+  [[ "$code" == 200 ]] && ok "https://$DOMAIN/ answers 200 at $VIP, its certificate checked (from $RUN_FROM)" ||
+    bad "https://$DOMAIN/ answered '$code' at $VIP (from $RUN_FROM)"
+  code="$(at curl -s -o /dev/null -w '%{http_code}' --max-time 15 "${to[@]}" "https://$DOMAIN/auth/realms/runai/.well-known/openid-configuration")"
   [[ "$code" == 200 ]] && ok "the identity provider answers at its name" || bad "the identity provider answered '$code'"
   runai_available() {
     kubectl -n runai get runaiconfig runai -o json 2>/dev/null |
